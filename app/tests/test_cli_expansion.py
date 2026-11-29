@@ -258,6 +258,161 @@ class ExpansionTests(unittest.TestCase):
             self.assertIn('不要重复添加或删除',envelope['error']['human_action'])
             self.assertEqual(index.read_bytes(),b'{broken')
 
+    def test_comment_library_recovers_verified_cli_history_without_network(self):
+        from tests.test_comment_collection import WORK, URL, CommentPages, root, page
+        from src.core.collect.comment_library import CommentLibrary
+        pages = CommentPages(WORK)
+        page(pages, 0, None, [root(1, 12, replies=3)])
+        runtime = self.runtime()
+        service = runtime.expansion_batches()
+        capture = pages.snapshot("此前的作品", URL, "2026-11-02T10:00:00+08:00")
+        capture["workPublishedAt"] = 1788508800
+        with patch("src.core.agent_workspace.comments.collect_comments", return_value=capture) as read:
+            plan = self.call("comments.prepare", dict(source=URL, request_id="saved-before-library"), runtime)
+            self.call("batches.start", dict(batch_id=plan["batch_id"], expected_hash=plan["plan_hash"],
+                                           network_consent=True), runtime)
+            until(lambda: not service.workers)
+            archive = CommentLibrary()
+            self.assertEqual(archive.sync_cli(), 0)
+            self.assertEqual(archive.sync_cli(), 0)
+            entry, = archive.entries()["items"]
+            self.assertEqual((entry["work"], entry["versions"], entry["status"]), (WORK, 1, "not_requested"))
+            result = archive.read(entry["number"], entry["digest"])
+            self.assertFalse(result["repliesRequested"])
+            self.assertEqual(result["workPublishedAt"], capture["workPublishedAt"])
+            self.assertEqual(result["rows"][0]["replies"], 3)
+            # A stray or interrupted file is not a finished and verified CLI job.
+            (service.root / "batch-incomplete.comments").write_text("{}")
+            self.assertEqual(archive.sync_cli(), 1)
+            self.assertEqual(archive.entries()["items"], [entry])
+            read.assert_called_once()
+
+    def test_comment_rank_ranges_replies_and_selective_export_use_one_capture(self):
+        import csv
+        from tests.test_comment_collection import WORK, URL, CommentPages, root, page
+        pages = CommentPages(WORK)
+        page(pages, 0, 100, [root(i, 101-i) for i in range(1,101)])
+        last = root(101, 100, replies=2)
+        last['reply_comment'] = [dict(cid='208', text='=正文', digg_count=4, reply_id='101')]
+        page(pages, 100, None, [last, root(102, 500)])
+        runtime = self.runtime()
+        service = runtime.expansion_batches()
+        def call(name, **args):
+            return self.call(name, args, runtime)
+        incomplete = pages.snapshot('作品', URL, 'now')
+        incomplete['replyNotice'] = '请检查抖音登录后重试'
+        with patch('src.core.agent_workspace.comments.collect_comments', return_value=incomplete) as browser:
+            plan = call('comments.prepare', source='分享 '+URL, request_id='example', include_replies=True)
+            job = dict(batch_id=plan['batch_id'])
+            start = dict(**job, expected_hash=plan['plan_hash'])
+            self.assertNotEqual(self.invoke('batches.start', start, runtime)[0], 0)
+            browser.assert_not_called()
+            call('batches.start', **start, network_consent=True)
+            until(lambda: not service.workers)
+            status = call('batches.show', **job)
+            self.assertEqual((status['state'],status['progress'],status['total']), ('partial',100,102))
+            self.assertEqual(status['message'], incomplete['replyNotice'])
+            first = call('comments.read', **job, end_rank=100, limit=100)
+            self.assertEqual(first['reply_notice'], incomplete['replyNotice'])
+            self.assertEqual((first['total'], first['root_count'], first['page_count'], first['reply_status']),
+                             (100, 102, 2, 'partial'))
+            self.assertEqual([r['id'] for r in first['items'][:3]], ['102','1','101'])
+            self.assertEqual(first['items'][-1]['id'], '98')
+            self.assertNotIn('thread', first['items'][0])
+            ranged = call('comments.read', **job, start_rank=3, end_rank=10, limit=2, offset=1)
+            self.assertEqual([r['rank'] for r in ranged['items']], [4,5])
+            self.assertTrue(ranged['has_more'])
+            thread = call('comments.replies', **job, comment_id='101')
+            self.assertEqual((thread['items'][0]['id'],thread['reply_status'],thread['reply_count']), ('208','partial',1))
+            self.assertEqual(call('comments.replies', **job, comment_id='1')['reply_status'], 'complete')
+            path = self.root/'评论.csv'
+            args = dict(**job, path=str(path), request_id='selected', start_rank=2, end_rank=3,
+                        comment_ids=['1'], reply_ids=['208'])
+            exported = call('comments.export', **args)
+            self.assertEqual((exported['root_count'], exported['reply_count']), (1,1))
+            with path.open(encoding='utf-8-sig',newline='') as output:
+                lines = list(csv.reader(output))
+            self.assertEqual([(r[0],r[1]) for r in lines[1:]], [('2','一级评论'),('3','楼中楼回复')])
+            self.assertEqual(lines[2][2], "'=正文")
+            self.assertEqual(lines[2][-4:], ["'" + WORK,'now','已读到末页','部分未核齐'])
+            outside = dict(**job, path=str(self.root/'越界.csv'), request_id='outside', start_rank=103)
+            self.assertNotEqual(self.invoke('comments.export', outside, runtime)[0], 0)
+            self.assertFalse(Path(outside['path']).exists())
+            self.assertTrue(call('comments.export', **args)['reused'])
+            path.write_text('自己的文件')
+            self.assertNotEqual(self.invoke('comments.export', args, runtime)[0], 0)
+            self.assertEqual(path.read_text(), '自己的文件')
+            args.update(path=str(self.root/'全量.json'),request_id='with-replies',format='json',
+                        comment_ids=['101'], reply_ids=[], include_replies=True)
+            call('comments.export', **args)
+            selected = json.loads(Path(args['path']).read_bytes())['items']
+            self.assertEqual([(r['id'],len(r['thread'])) for r in selected],[('101',1)])
+            self.assertNotEqual(self.invoke('comments.export', {**args,'comment_ids':['102']}, runtime)[0], 0)
+            call('batches.start', **start, network_consent=True, resume=True)
+            browser.assert_called_once()
+
+    def test_comment_read_can_finish_replies_or_cancel_before_ranking(self):
+        from tests.test_comment_collection import CommentPages, WORK, URL, page, root
+        pages = CommentPages(WORK)
+        page(pages, 0, None, [root(3,9,2)])
+        runtime = self.runtime()
+        service = runtime.expansion_batches()
+        for action in ('comments.finish-replies','batches.cancel'):
+            entered = threading.Event()
+            release = threading.Event()
+            def collect(source, *, roots_ready, finish_replies, cancelled, **kwargs):
+                if action == 'comments.finish-replies':
+                    roots_ready()
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError('采集控制超时')
+                if cancelled():
+                    raise InterruptedError('已停止')
+                self.assertTrue(finish_replies())
+                return pages.snapshot('作品', URL, 'now')
+            with patch('src.core.agent_workspace.comments.collect_comments', side_effect=collect):
+                plan = self.call('comments.prepare',dict(source=URL,request_id=action.split('.')[1],
+                                 include_replies=True),runtime)
+                job = dict(batch_id=plan['batch_id'])
+                self.call('batches.start',dict(**job,expected_hash=plan['plan_hash'], network_consent=True),runtime)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    self.call(action,job,runtime)
+                finally:
+                    release.set()
+                until(lambda:not service.workers)
+            state = self.call('batches.show',job,runtime)['state']
+            self.assertEqual(state, 'partial' if action=='comments.finish-replies' else 'cancelled')
+
+    def test_comments_without_replies_and_incomplete_roots(self):
+        from tests.test_comment_collection import WORK, URL, CommentPages, CommentReadError, page, root
+        pages = CommentPages(WORK)
+        page(pages, 0, None, [root(1,10,1)])
+        runtime = self.runtime()
+        service = runtime.expansion_batches()
+        def collect(source, **options):
+            self.assertTrue(options['finish_replies']())
+            if source != URL:
+                raise CommentReadError('未到末页')
+            return pages.snapshot('作品', URL, 'now')
+        with patch('src.core.agent_workspace.comments.collect_comments', side_effect=collect) as read:
+            for idx, source in enumerate([URL, 'https://v.douyin.com/abc/']):
+                plan = self.call('comments.prepare', dict(request_id='work'+str(idx),source=source), runtime)
+                job = dict(batch_id=plan['batch_id'])
+                self.call('batches.start', dict(**job,expected_hash=plan['plan_hash'],network_consent=True),runtime)
+                until(lambda: not service.workers)
+                if idx:
+                    self.assertEqual(self.call('batches.show',job,runtime)['state'],'failed')
+                    self.assertNotEqual(self.invoke('comments.read', job, runtime)[0], 0)
+                else:
+                    result = self.call('comments.read',job,runtime)
+                    self.assertEqual((result['reply_status'],result['root_count']), ('not_requested',1))
+                    self.assertNotEqual(self.invoke('comments.replies', dict(**job,comment_id='1'),runtime)[0], 0)
+                    self.assertNotEqual(self.invoke('comments.read',dict(**job,start_rank=0),runtime)[0],0)
+            self.assertNotEqual(self.invoke('comments.prepare',dict(request_id='bad',
+                source='https://www.douyin.com/user/MS4w'),runtime)[0],0)
+            self.assertEqual(read.call_count,2)
+
     def test_collection_actual_service_injected_history_selection_and_exports(self):
         from src.core.collect.application import CollectionApplicationService
         from src.core.collect.contracts import CollectResult
@@ -287,6 +442,111 @@ class ExpansionTests(unittest.TestCase):
                 output = self.root / ('table.' + fmt)
                 self.call('collect.export', dict(record_id=record_id, format=fmt, path=str(output), request_id='table-' + fmt), runtime)
                 self.assertGreater(output.stat().st_size, 100)
+
+    def test_collection_exports_match_the_same_work_across_share_links(self):
+        import csv
+        from openpyxl import load_workbook
+        from src.core.collect.history import CollectionHistoryRepository
+        from src.core.collect.models import CollectedItem
+
+        self.enterContext(patch('src.core.models_manager.app_data_dir', return_value=self.root/'appdata'))
+        items = [CollectedItem('12345'), CollectedItem('23456'), CollectedItem('34567',
+                 work_url='https://v.douyin.com/old-share/')]
+        record = CollectionHistoryRepository().add_record(items, platform='douyin', homepage_url='',
+            source_method='anonymous_public', completion='complete').selected_record
+        for eid, url, text in [
+                ('old', items[0].work_url, '旧稿'),
+                ('updated', 'https://www.iesdouyin.com/share/video/12345/?source=a', '当前稿'),
+                ('xhs', 'https://www.xiaohongshu.com/explore/23456', '别的平台'),
+                ('homepage', 'https://www.douyin.com/user/23456', '账号主页'),
+                ('foreign', 'https://example.com/video/23456', '只是路径相似'),
+                ('short', items[2].work_url, '原短链接')]:
+            library.save(Transcript(text, [Segment(text, 1, 2)], source=url), text, entry_id=eid)
+        for fmt in ('csv', 'xlsx'):
+            path = self.root / ('match.' + fmt)
+            self.call('collect.export', dict(record_id=record.record_id, format=fmt,
+                path=str(path), request_id='match-' + fmt))
+            if fmt == 'csv':
+                with path.open(encoding='utf-8-sig', newline='') as stream:
+                    texts = [row['转录文稿'] for row in csv.DictReader(stream)]
+            else:
+                book = load_workbook(path, read_only=True)
+                try:
+                    texts = [row[10] or '' for row in book.active.values][1:]
+                finally:
+                    book.close()
+            self.assertEqual(texts, ['[00:01] 当前稿', '', '[00:01] 原短链接'])
+
+    def test_legacy_shortlink_matches_verified_work_but_not_conflicting_identity(self):
+        from src.core.collect.export import saved_transcripts_for
+        from src.core.collect.models import CollectedItem
+        items = [CollectedItem(str(i)) for i in (12345, 23456, 34567, 45678)]
+        def manuscript(source, platform, work, text, original=''):
+            library.save(Transcript(text, [Segment(text, 1, 2)], source=source,
+                meta={'cover_platform': platform, 'cover_work_id': work, 'original_url':original}), text)
+        manuscript('https://v.douyin.com/old-share/', 'douyin', '12345', '原有的文稿')
+        manuscript('https://v.douyin.com/other/', 'xiaohongshu', '23456', '平台冲突')
+        manuscript(items[2].work_url, 'douyin', '45678', '编号冲突')
+        for source in ('https://www.douyin.com/?modal_id=34567', 'https://www.douyin.com/note/34567',
+                       'https://www.douyin.com/search/test?modal_id=34567', 'https://www.douyin.com/jingxuan?modal_id=34567',
+                       'https://www.douyin.com/share/video/45678?modal_id=34567'):
+            manuscript(source, 'douyin', '45678', '另一个作品的正文', 'https://v.douyin.com/old-link/')
+        self.assertEqual(saved_transcripts_for(items), {items[0].stable_key: '[00:01] 原有的文稿'})
+
+    def test_excel_replay_verifies_original_bytes_across_dates_and_legacy_receipts(self):
+        from datetime import datetime, timezone
+        import hashlib
+        from src.core.agent_workspace.store import WorkspaceStore
+        from src.core.collect.history import CollectionHistoryRepository
+        from src.core.collect.models import CollectedItem
+
+        class Earlier(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2020, 1, 1, tzinfo=tz)
+
+        self.enterContext(patch('src.core.models_manager.app_data_dir', return_value=self.root/'appdata'))
+        item = CollectedItem('12345')
+        record = CollectionHistoryRepository().add_record([item], platform='douyin', homepage_url='',
+            source_method='anonymous_public', completion='complete').selected_record
+        store = WorkspaceStore()
+        for name in ('current', 'legacy'):
+            with self.subTest(receipt=name):
+                path = self.root / (name + '.xlsx')
+                args = dict(record_id=record.record_id, format='xlsx', path=str(path), request_id=name)
+                with patch('openpyxl.writer.excel.datetime', SimpleNamespace(datetime=Earlier, timezone=timezone)):
+                    first = self.call('collect.export', args)
+                saved = path.read_bytes()
+                self.assertEqual(first['sha256'], hashlib.sha256(saved).hexdigest())
+                key = 'file-export:' + name
+                receipt = store.preference(key)
+                if name == 'legacy':
+                    receipt['intent'] = digest(encode([[record.to_dict(), 'xlsx'], str(path), first['sha256']]))
+                store.preference(key, {**receipt, 'state': 'prepared'})
+                replay = self.call('collect.export', args)
+                self.assertEqual(replay, {**first, 'reused': True})
+                self.assertEqual(store.preference(key)['state'], 'committed')
+                self.assertEqual(path.read_bytes(), saved)
+                moved = self.root / 'new-location.xlsx'
+                self.assertNotEqual(self.invoke('collect.export', {**args, 'path': str(moved)})[0], 0)
+                self.assertFalse(moved.exists())
+                if name == 'current':
+                    # The reservation can also survive a stop before the file is linked.
+                    store.preference(key, {**store.preference(key), 'state': 'prepared'})
+                    path.unlink()
+                    recovered = self.call('collect.export', args)
+                    self.assertFalse(recovered['reused'])
+                    self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), recovered['sha256'])
+                    self.assertTrue(self.call('collect.export', args)['reused'])
+
+        # A new manuscript genuinely changes the table despite an unchanged history record.
+        eid = library.save(Transcript('新增的稿', [], source=item.work_url), '新稿')
+        self.assertNotEqual(self.invoke('collect.export', args)[0], 0)
+        self.assertEqual(path.read_bytes(), saved)
+        library.delete(eid)
+        path.write_bytes(b'user-edited')
+        self.assertNotEqual(self.invoke('collect.export', args)[0], 0)
+        self.assertEqual(path.read_bytes(), b'user-edited')
 
     def test_changed_frozen_source_cannot_be_restored_or_started(self):
         runtime = self.runtime()

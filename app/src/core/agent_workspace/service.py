@@ -28,7 +28,8 @@ OPERATIONS = OPERATIONS | frozenset({'order_folders', 'export_document', 'save_o
     'batch_prepare', 'batch_start', 'batch_show', 'batch_list', 'batch_cancel',
     'rss_fetch', 'rss_feeds', 'rss_select', 'collect_prepare', 'collect_history', 'collect_select', 'collect_export'})
 OPERATIONS = OPERATIONS | frozenset({'control_poll', 'control_show', 'settings_show', 'settings_apply', 'models_list', 'models_action', 'updates', 'batch_download'})
-OPERATIONS = OPERATIONS | frozenset({'batch_stage', 'batch_configure', 'batch_control', 'batch_poll'})
+OPERATIONS = OPERATIONS | frozenset({'batch_stage', 'batch_configure', 'batch_control', 'batch_poll', 'batch_result_stats'})
+OPERATIONS |= {'comments_prepare', 'comments_read', 'comments_replies', 'comments_export', 'comments_finish_replies'}
 
 
 def _conversation_task_payloads(conversation_id, runner):

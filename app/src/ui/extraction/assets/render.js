@@ -171,7 +171,7 @@ function renderBoard(added=new Set()){
   let cloudError=board.querySelector('.nx-service-error');
   if(!cloudError){cloudError=document.createElement('div');cloudError.className='nx-service-error';cloudError.setAttribute('role','status');board.prepend(cloudError)}
   cloudError.hidden=!batchError;
-  const errorHTML=batchError?`<span>任务列表暂未更新，已有任务和结果保留。${esc(batchError)}</span><button class="textbtn" onclick="act('batch_refresh')">刷新</button>`:'';
+  const errorHTML=batchError?`<span>${esc(batchError)}</span><button class="textbtn" onclick="act('batch_refresh')">刷新</button>`:'';
   if(cloudError.innerHTML!==errorHTML)cloudError.innerHTML=errorHTML;
   const bar=board.querySelector('.boardbar');
   const scopeCount=tasks.filter(t=>Boolean(t.group)===(filter==='batch')).length+workspaceBatches.filter(b=>Boolean(b.workspace.group)===(filter==='batch')).reduce((n,b)=>n+b.visible_total,0);
@@ -296,10 +296,7 @@ function renderIntake(){
     <div class="hintdrop" aria-hidden="true"><span class="drop-symbol">${icon('upload')}</span><strong>松开即可添加</strong><span>支持一次拖入多个音视频文件</span></div>
   </div></div>
   <div class="link-side"><div class="lead">${icon('link')}<h3>粘贴作品链接</h3></div><form class="url-form" onsubmit="grab(event)"><input id="url" aria-label="作品或播客链接" value="${esc(urlText)}" oninput="urlText=this.value" placeholder="抖音、小红书、B站、YouTube、播客RSS等作品链接"><button class="btn primary" type="submit">加入任务</button></form><div class="error-inline" id="urlError" hidden></div></div>
-  <div class="recorder ${recording?'is-recording':''}">
-    <div class="recorder-head"><div class="recorder-title"><span class="recorder-symbol">${icon('mic')}</span><h3>录一段声音</h3></div><button class="recorder-folder" aria-label="设置录音保存位置" title="录音保存到：${esc(recordFolder)}" onclick="chooseFolder('record')">${icon('folder')}<span>${esc(recordFolder)}</span>${icon('arrow')}</button></div>
-    <div class="recorder-body">${recording?`<div class="live-record"><span class="recording"><i class="recording-dot"></i>${recordBusy||'正在录制'} · ${source}</span><button class="record-cancel" onclick="cancelRecord()">取消</button></div>`:`<div class="record-source" role="group" aria-label="声音来源" data-source="${source}">${[['麦克风','mic'],['系统声音','monitor'],['混录','mix']].map(([n,i])=>`<button class="${source===n?'on':''}" aria-pressed="${source===n}" onclick="setSource('${n}')">${icon(i)}<span>${n}</span></button>`).join('')}</div>`}
-    <button class="record-trigger ${recording?'stop':''}" aria-label="${recordBusy||(recording?`结束录音，已录制${recordTime()}`:'开始录音')}" ${recordBusy?'disabled':''} title="${recording?'点击结束录音':'开始录音'}" onclick="toggleRecord()"><span class="record-trigger-mark"></span><span>${recordBusy||(recording?'录制中':'开始录音')}</span>${recording?`<span class="record-trigger-time" id="recTime">${recordTime()}</span>`:''}</button></div>
-  </div></div></div>`;
+  ${recorderCard.markup()}</div></div>`;
+  recorderCard.mount();
   syncLinkSubmit();requestAnimationFrame(positionWorkbench);
 }

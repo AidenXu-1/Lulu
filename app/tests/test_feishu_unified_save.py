@@ -4,7 +4,7 @@ from dataclasses import replace
 import tempfile
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from src.core import feishu, feishu_mapping as m, feishu_save as s, feishu_documents as docs
 from src.core.feishu_storage import WorkArchiveRecord
@@ -14,32 +14,142 @@ def field(fid,name,kind=1,**kwargs):return {'field_id':fid,'field_name':name,'ty
 FIELDS=[field('a','视频名称'),field('b','点赞数',2),field('c','逐字稿文案'),field('d','主题'),field('e','话题/开头拆解'),field('f','收藏',2)]
 
 
+class ApiSessionTests(unittest.TestCase):
+    def test_scoped_connection_reused_and_closed_after_error(self):
+        from unittest.mock import MagicMock
+        session=MagicMock();response=MagicMock();response.json.return_value={'code':0,'data':{}}
+        session.request.return_value=response
+        with patch('requests.Session',return_value=session),patch('requests.request') as ordinary:
+            with self.assertRaisesRegex(RuntimeError,'stop'):
+                with feishu.api_session():
+                    feishu._api('GET','/fake','fake')
+                    with feishu.api_session():feishu._api('GET','/fake','fake')
+                    raise RuntimeError('stop')
+            self.assertEqual(session.request.call_count,2);session.close.assert_called_once()
+            ordinary.return_value=response;feishu._api('GET','/fake','fake');ordinary.assert_called_once()
 
 
+class MappingTests(unittest.TestCase):
+    def test_collected_details_are_serialized_without_overwriting_manual_tags(self):
+        keys=('platform','content_kind','author_verify','tags','original_transcript_text')
+        fields=[field(key,m.SOURCE_BY_KEY[key].name,m.SOURCE_BY_KEY[key].types[0]) for key in keys]
+        fields.append(field('manual','标签'))
+        chosen,_=m.suggest_mapping(fields)
+        record=WorkArchiveRecord(platform='douyin',content_kind='video',author_verify='认证',
+            tags=('学习','创作'),original_transcript_text='原文')
+        values=m.mapped_values(record,fields,chosen)
+        self.assertEqual(values,{'来源平台':'抖音','作品类型':'视频','作者认证':'认证',
+            '作品话题':'学习、创作','原始转录':'原文'})
+        self.assertEqual(m.source_value(WorkArchiveRecord(),'content_kind'),'')
+        self.assertEqual(m.source_value(WorkArchiveRecord(),'tags'),'')
+    def test_excluded_metadata_is_not_automatched_even_from_saved_mapping(self):
+        excluded={'work_id':('作品ID',1),'author_id':('作者平台号',1),
+            'author_fans':('作者粉丝数',1),'author_total_likes':('作者总获赞',2),
+            'author_works':('作者作品数',2),'language':('语种',1)}
+        fields=[field('title','标题')]+[field(key,name,kind) for key,(name,kind) in excluded.items()]
+        saved={key:{'field_id':key,'type':kind} for key,(_,kind) in excluded.items()}
+        chosen,issues=m.suggest_mapping(fields,saved)
+        self.assertFalse(set(excluded)&set(chosen))
+        self.assertEqual(m.mapped_values(WorkArchiveRecord(title='保留作品',work_id='id',
+            author_id='handle',author_fans=123,author_total_likes=45,author_works=6,language='zh'),
+            fields,chosen),{'标题':'保留作品'})
 
+    def test_aliases_and_manual_analysis(self):
+        chosen,issues=m.suggest_mapping(FIELDS)
+        self.assertEqual(issues,[])
+        self.assertEqual(chosen['title']['field_id'],'a')
+        payload=m.mapped_values(WorkArchiveRecord(title='一',like_count=0,transcript_text='完整正文'),FIELDS,chosen)
+        self.assertEqual(payload,{'视频名称':'一','点赞数':0,'逐字稿文案':'完整正文'})
+    def test_ambiguous_and_wrong_type_do_not_guess(self):
+        chosen,issues=m.suggest_mapping([field('a','点赞数',2),field('b','点赞量',2),field('c','转录文稿',20)])
+        self.assertIsNone(chosen['like_count']);self.assertIn('like_count',issues);self.assertIn('transcript_text',issues)
+    def test_saved_id_survives_rename_not_delete_or_type_change(self):
+        chosen,_=m.suggest_mapping(FIELDS)
+        renamed=[dict(x,field_name='我的视频') if x['field_id']=='a' else x for x in FIELDS]
+        resolved,issues=m.suggest_mapping(renamed,chosen)
+        self.assertNotIn('title',issues);self.assertEqual(resolved['title']['field_id'],'a')
+        renamed[0]['field_id']='new'
+        self.assertIn('title',m.suggest_mapping(renamed,chosen)[1])
+        renamed[0]=field('a','视频名称',2)
+        self.assertIn('title',m.suggest_mapping(renamed,chosen)[1])
+    def test_previously_skipped_field_not_automatically_added(self):
+        chosen,_=m.suggest_mapping([field('a','标题')])
+        result,_=m.suggest_mapping([field('a','标题'),field('b','点赞',2)],chosen)
+        self.assertIsNone(result['like_count'])
+    def test_protected_formula_duplicate_destinations_block(self):
+        for f in (field('a','主题'),field('a','标题',1,is_computed=True)):
+            with self.assertRaises(ValueError):m.validate_mapping([f],{'title':{'field_id':'a','type':1}})
+        with self.assertRaises(ValueError):m.validate_mapping([field('a','标题')],{'title':{'field_id':'a','type':1},'description':{'field_id':'a','type':1}})
+    def test_exact_name_type_conflict_never_silently_uses_alias(self):
+        chosen,issues=m.suggest_mapping([field('a','点赞',1),field('b','点赞数',2)])
+        self.assertIsNone(chosen['like_count']);self.assertIn('like_count',issues)
 
+    def test_saved_column_renamed_as_manual_or_made_readonly_is_blocked(self):
+        saved={'title':{'field_id':'a','type':1}}
+        for f in (field('a','主题'),field('a','标题',is_readonly=True)):
+            chosen,issues=m.suggest_mapping([f],saved)
+            self.assertIsNone(chosen['title']);self.assertIn('title',issues)
+            with self.assertRaises(ValueError):m.validate_mapping([f],saved)
 
+    def test_empty_values_do_not_create_empty_rows(self):
+        chosen,_=m.suggest_mapping(FIELDS)
+        with self.assertRaises(ValueError):m.mapped_values(WorkArchiveRecord(),FIELDS,chosen)
+    def test_user_templates_have_correct_order_and_manual_blanks(self):
+        self.assertEqual([x[0] for x in m.template_fields('topic')],['标题','发布日期','时长','点赞','收藏','评论','分享','原作品链接','音视频直链','逐字稿文案','主题','话题/开头拆解','封面','标签','作者昵称','采集日期'])
+        self.assertEqual([x[0] for x in m.template_fields('research')],['标题','作者昵称','发布日期','时长','点赞','收藏','评论','分享','原作品链接','音视频直链','转录文稿','封面','音视频附件','采集时间'])
+        self.assertNotIn('recommend_count',m.SOURCE_BY_KEY)
+        for kind in ('topic','research'):
+            fields=[field(str(i),spec[0],spec[1]) for i,spec in enumerate(m.template_fields(kind))]
+            chosen,_=m.suggest_mapping(fields)
+            values=m.mapped_values(WorkArchiveRecord(title='作品',author_name='作者',published_at_ms=1700000000000,captured_at_ms=1800000000000),fields,chosen)
+            self.assertEqual(values['作者昵称'],'作者')
+            self.assertEqual(values['发布日期'],1700000000000)
+            self.assertEqual(values['采集日期' if kind=='topic' else '采集时间'],1800000000000)
+            self.assertFalse({'主题','话题/开头拆解','标签','推荐'} & values.keys())
 
+    def test_template_number_properties_follow_native_feishu_contract(self):
+        # Official app-table-field/guide: integer thousands is "1,000".
+        # CLI's style.thousands_separator is a different representation.
+        for kind in ('topic', 'research'):
+            numeric=[feishu._bitable_field_payload(x) for x in m.template_fields(kind) if x[1]==2]
+            self.assertEqual(len(numeric),4)
+            for payload in numeric:
+                self.assertEqual(payload['property'],{'formatter':'1,000'})
 
+    def test_failed_template_setup_exposes_created_base_and_blocks_duplicate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store=s.SaveStore(Path(folder));selection={'template_id':'topic','name':'测试','operation_id':'op'}
+            with patch.object(feishu,'_user_token',return_value='fake'),patch.object(feishu,'_api',return_value={'app':{'app_token':'NEW','url':'https://feishu.cn/base/NEW'}}) as api,patch.object(feishu,'_prepare_initial_bitable_table',side_effect=feishu.FeishuApiError(1254001,'飞书接口报错(code 1254001)。')):
+                with self.assertRaisesRegex(feishu.FeishuApiError,'已创建.*https://feishu.cn/base/NEW'):
+                    s._create_table(selection,store,'user')
+                self.assertEqual(store.read(s.digest(['user','new-table','op']))['state'],'created')
+                with self.assertRaisesRegex(ValueError,'上次新建表格尚未确认'):
+                    s._create_table(selection,store,'user')
+                self.assertEqual(api.call_count,1)
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    def test_builtin_templates_survive_source_unavailability(self):
+        from src.core.feishu_templates import template_definition
+        with tempfile.TemporaryDirectory() as folder:
+            for kind in ('topic','research'):
+                definition=template_definition(kind)
+                actual=[field(str(i),spec[0],spec[1]) for i,spec in enumerate(definition['fields'])]
+                calls=[]
+                def api(method,path,token,**kwargs):
+                    calls.append((method,path,kwargs))
+                    if method=='POST' and path=='/bitable/v1/apps':return {'app':{'app_token':'NEW'}}
+                    if method=='GET' and path=='/bitable/v1/apps/NEW/tables/T/views':return {'items':[{'view_id':'V'}]}
+                    if method=='PATCH' and path=='/bitable/v1/apps/NEW/tables/T/views/V':return {}
+                    raise AssertionError('Unexpected source access: '+path)
+                with patch.object(feishu,'_api',side_effect=api),patch.object(feishu,'_user_token',return_value='fake'),patch.object(feishu,'_prepare_initial_bitable_table',return_value='T') as prepare,patch.object(s,'table_fields',return_value=actual):
+                    s._create_table({'template_id':kind,'name':'新库','operation_id':kind},s.SaveStore(Path(folder)),'user')
+                    self.assertEqual(prepare.call_args.args[1:3],(definition['table_name'],definition['fields']))
+                    self.assertEqual(calls[-1][2]['json'],{'view_name':definition['view_name']})
+                changed=template_definition(kind);changed['fields'].clear()
+                self.assertTrue(template_definition(kind)['fields'])
+    def test_folder_and_base_links_are_validated(self):
+        self.assertEqual(s.parse_resource('https://my.feishu.cn/drive/folder/Abc',('folder','wiki'))[:2],('folder','Abc'))
+        for url in ('http://my.feishu.cn/base/abc','https://feishu.cn.evil.test/base/abc','https://user@my.feishu.cn/base/abc'):
+            with self.assertRaises(ValueError):s.parse_resource(url)
 
 
 class SaveTests(unittest.TestCase):
@@ -66,6 +176,239 @@ class SaveTests(unittest.TestCase):
         raise AssertionError((method,path,kw))
     def save(self,*records):return s.save_records(tuple(records),self.selection,store=self.store)
 
+    def managed_cover(self):
+        from PIL import Image
+        root = Path(self.tmp.name) / 'data'
+        self.enterContext(patch('src.core.models_manager.app_data_dir', return_value=root))
+        fields = FIELDS + [field('cover', '封面', 17)]
+        self.enterContext(patch.object(s, 'table_fields', return_value=fields))
+        self.selection['field_map'] = m.suggest_mapping(fields)[0]
+        self.fail_title = '明确拒收的标题'
+        path = root / 'collection/covers/douyin/original.png'
+        path.parent.mkdir(parents=True)
+        Image.new('RGB', (2, 2), 'red').save(path)
+        record = WorkArchiveRecord(source_id='local-cover', title='作品', cover_local_path='douyin/original.png')
+        return path, record
+
+    def test_changed_path_after_cover_check_never_uploads_the_replacement(self):
+        from PIL import Image
+        from src.core.collect import export
+        path, record = self.managed_cover()
+        original = path.read_bytes()
+        replacement = path.with_name('other.png')
+        Image.new('RGB', (2, 2), 'blue').save(replacement)
+        checked_read = export._managed_cover_file
+        def replace_after_check(*args, **kwargs):
+            checked = checked_read(*args, **kwargs)
+            replacement.replace(path)
+            return checked
+        with patch.object(export, '_managed_cover_file', side_effect=replace_after_check), \
+                patch.object(feishu, '_upload_bitable_image_once', return_value='original-file') as upload:
+            self.assertTrue(self.save(record).complete)
+            upload.assert_called_once()
+            self.assertEqual(upload.call_args.args[-1], original)
+            self.assertNotEqual(upload.call_args.args[-1], path.read_bytes())
+
+    def test_cover_link_retry_reuses_uploaded_bytes_and_the_original_row(self):
+        path, record = self.managed_cover()
+        writes = []
+        def api(method, endpoint, token, **kwargs):
+            if method == 'POST' and 'batch_update' in endpoint:
+                row = kwargs['json']['records'][0]
+                if '封面' in row['fields']:
+                    writes.append((endpoint, row))
+                    if len(writes) == 1:
+                        raise feishu.FeishuApiError(1254000, '测试写表失败')
+            return self.api(method, endpoint, token, **kwargs)
+        with patch.object(feishu, '_api', side_effect=api), \
+                patch.object(feishu, '_upload_bitable_image_once', return_value='original-file') as upload:
+            first = self.save(record)
+            self.assertEqual((first.row_success, first.attachment_failed), (1, 1))
+            self.assertNotIn('封面', self.rows['rec1'])
+            self.store = s.SaveStore(self.store.root)
+            self.selection['operation_id'] = 'manual-retry'
+            self.assertTrue(self.save(record).complete)
+            self.assertTrue(self.save(record).complete)
+            upload.assert_called_once()
+            self.assertEqual(upload.call_args.args[-1], path.read_bytes())
+            self.assertEqual(len(self.rows), 1)
+            self.assertEqual(len(writes), 2)
+            self.assertEqual(writes[0], writes[1])
+            self.assertEqual(writes[1][1], {'record_id':'rec1', 'fields':{'封面':[{'file_token':'original-file'}]}})
+
+    def test_reopened_dialog_links_the_original_even_if_local_cover_is_gone(self):
+        path, record = self.managed_cover()
+        with patch.object(feishu, '_upload_bitable_image_once', return_value='original-file') as upload:
+            with patch.object(feishu, 'batch_update_records', side_effect=ValueError('写表中断')):
+                self.assertEqual(self.save(record).attachment_failed, 1)
+            path.unlink()
+            self.selection['operation_id'] = 'reopened-dialog'
+            self.assertTrue(self.save(record).complete)
+            self.assertTrue(self.save(record).complete)
+            upload.assert_called_once()
+            self.assertEqual(self.rows['rec1']['封面'], [{'file_token':'original-file'}])
+
+    def test_uncertain_cover_upload_is_not_replayed_and_invalid_files_never_reach_feishu(self):
+        from src.core.collect import export
+        path, record = self.managed_cover()
+        lost = feishu.FeishuTransportError(retryable_not_sent=False, uncertain=True, message='回包中断')
+        with patch.object(feishu, '_upload_bitable_image_once', side_effect=lost) as upload:
+            self.assertEqual(self.save(record).attachment_failed, 1)
+            result = self.save(record)
+            self.assertEqual(result.attachment_failed, 1)
+            self.assertIn('待核对', result.errors[0])
+            upload.assert_called_once()
+        self.selection['operation_id'] = 'another-save'
+        with patch.object(feishu, 'upload_bitable_image') as upload:
+            path.write_bytes(b'not a PNG')
+            self.assertEqual(self.save(record).attachment_failed, 1)
+            with path.open('wb') as stream:
+                stream.truncate(export._BITABLE_COVER_MAX_BYTES + 1)
+            with patch('src.core.collect.export.os.read', side_effect=AssertionError('不应读取超限封面')) as read:
+                self.assertEqual(self.save(record).attachment_failed, 1)
+                read.assert_not_called()
+            upload.assert_not_called()
+
+    def test_malformed_success_response_requires_confirmation_and_truncated_image_is_rejected(self):
+        path, record = self.managed_cover()
+        response = Mock(status_code=200)
+        response.json.return_value = {'code':0, 'data':[{}]}
+        with patch('requests.post', return_value=response) as send:
+            for _ in range(2):
+                result = self.save(record)
+                self.assertEqual(result.attachment_failed, 1)
+                self.assertIn('待核对', result.errors[0])
+            self.assertEqual(send.call_count, 1)
+            path.write_bytes(b'\x89PNG\r\n\x1a\n')
+            self.selection['operation_id'] = 'new-attempt'
+            self.assertEqual(self.save(record).attachment_failed, 1)
+            self.assertEqual(send.call_count, 1)
+
+    def test_cover_column_changes_during_upload_do_not_overwrite_another_cell(self):
+        _, record = self.managed_cover()
+        def uploaded(*args, **kwargs):
+            self.rows['rec1']['封面'] = [{'file_token':'manual'}]
+            s.table_fields.return_value = FIELDS + [field('cover','原始封面',17), field('other','封面',17)]
+            return 'our-file'
+        with patch.object(feishu, '_upload_bitable_image_once', side_effect=uploaded) as send:
+            self.assertEqual(self.save(record).attachment_failed, 1)
+            self.assertTrue(self.save(record).complete)
+            self.assertEqual(self.rows['rec1']['封面'], [{'file_token':'manual'}])
+            self.assertEqual(self.rows['rec1']['原始封面'], [{'file_token':'our-file'}])
+            send.assert_called_once()
+
+    def test_gateway_error_after_upload_cannot_be_replayed(self):
+        _, record = self.managed_cover()
+        response = Mock(status_code=502)
+        response.json.return_value = {'code':502, 'msg':'gateway error'}
+        with patch('requests.post', return_value=response) as send:
+            for _ in range(2):
+                self.assertIn('待核对', self.save(record).errors[0])
+            send.assert_called_once()
+            self.assertNotIn('封面', self.rows['rec1'])
+
+    def test_stopping_after_image_read_or_while_waiting_for_upload_slot(self):
+        from src.core.collect import export
+        _, record = self.managed_cover()
+        read = export.read_bitable_cover
+        for stop_at in ('read', 'slot'):
+            stopped = False
+            def read_image(path):
+                nonlocal stopped
+                data = read(path)
+                stopped = stop_at == 'read'
+                return data
+            def enter_slot(send):
+                nonlocal stopped
+                stopped = True
+                return send()
+            with patch.object(export, 'read_bitable_cover', side_effect=read_image), \
+                    patch.object(feishu, '_bitable_media_request', side_effect=enter_slot), \
+                    patch('requests.post') as post:
+                result = s.save_records((record,), self.selection, store=self.store, cancelled=lambda:stopped)
+                self.assertEqual(result.attachment_failed, 1)
+                post.assert_not_called()
+        with patch.object(feishu, '_upload_bitable_image_once', return_value='after-retry') as upload:
+            self.assertTrue(self.save(record).complete)
+            upload.assert_called_once()
+
+    def test_recreated_column_with_same_name_gets_a_fresh_update_without_reupload(self):
+        _, record = self.managed_cover()
+        writes = []
+        def api(method, endpoint, token, **kwargs):
+            if endpoint in writes:
+                return {'records':[{'record_id':'rec1'}]}
+            reply = self.api(method, endpoint, token, **kwargs)
+            if method == 'POST' and 'batch_update' in endpoint and '封面' in kwargs['json']['records'][0]['fields']:
+                writes.append(endpoint)
+                if len(writes) == 1:
+                    raise feishu.FeishuTransportError(retryable_not_sent=False, uncertain=True, message='写表回包丢失')
+            return reply
+        with patch.object(feishu, '_api', side_effect=api), \
+                patch.object(feishu, '_upload_bitable_image_once', return_value='original-file') as upload:
+            self.assertEqual(self.save(record).attachment_failed, 1)
+            del self.rows['rec1']['封面']
+            fields = FIELDS + [field('new-cover-column', '封面', 17)]
+            self.selection['field_map'] = m.suggest_mapping(fields)[0]
+            with patch.object(s, 'table_fields', return_value=fields):
+                retried = self.save(record)
+                self.assertTrue(retried.complete, (retried.errors, writes))
+            self.assertEqual(len(set(writes)), 2)
+            upload.assert_called_once()
+            self.assertEqual(self.rows['rec1']['封面'], [{'file_token':'original-file'}])
+
+    def test_updates_preserve_manual_fields_and_missing_values(self):
+        record=WorkArchiveRecord(source_id='local1',title='A',like_count=9)
+        self.assertTrue(self.save(record).complete)
+        self.rows['rec1'].update({'主题':'用户分析','收藏':88})
+        self.selection['operation_id']='two'
+        self.assertTrue(self.save(replace(record,like_count=12)).complete)
+        self.assertEqual(len(self.rows),1);self.assertEqual(self.rows['rec1']['主题'],'用户分析');self.assertEqual(self.rows['rec1']['收藏'],88)
+    def test_copy_creates_one_then_retry_does_not_duplicate(self):
+        record=WorkArchiveRecord(source_id='local1',title='A')
+        self.save(record);self.selection.update(operation_id='two',repeat_mode='copy')
+        self.save(record);self.save(record)
+        self.assertEqual(len(self.rows),2)
+    def test_batch_partial_retry_only_unfinished_rows(self):
+        records=[WorkArchiveRecord(source_id='a',title='A'),WorkArchiveRecord(source_id='b',title='B')]
+        self.fail_title='B';result=self.save(*records)
+        self.assertEqual((result.row_success,result.row_failed),(1,1))
+        self.fail_title=None;result=self.save(*records)
+        self.assertTrue(result.complete);self.assertEqual(len(self.rows),2)
+        self.assertEqual(sum('batch_create' in p for _,p,_ in self.calls),3)
+    def test_account_change_zero_write(self):
+        self.selection['account_id']='OTHER'
+        with self.assertRaises(ValueError):self.save(WorkArchiveRecord(title='A'))
+        self.assertEqual(self.calls,[])
+    def test_unknown_response_blocks_repeated_create(self):
+        original=self.api
+        def lost(method,path,token,**kw):
+            result=original(method,path,token,**kw)
+            if 'batch_create' in path:raise feishu.FeishuTransportError(retryable_not_sent=False,uncertain=True,message='超时')
+            return result
+        with patch.object(feishu,'_api',side_effect=lost):
+            result=self.save(WorkArchiveRecord(source_id='a',title='A'))
+        self.assertEqual(result.row_unconfirmed,1)
+        result=self.save(WorkArchiveRecord(source_id='a',title='A'))
+        self.assertEqual(result.row_unconfirmed,1);self.assertEqual(len(self.rows),1)
+    def test_deleted_record_never_silently_recreated(self):
+        record=WorkArchiveRecord(source_id='a',title='A');self.save(record);self.rows.clear()
+        self.selection['operation_id']='two';result=self.save(record)
+        self.assertEqual(result.row_failed,1);self.assertEqual(len(self.rows),0)
+    def test_two_local_manuscripts_same_work_keep_separate_identity(self):
+        self.save(WorkArchiveRecord(source_id='a',title='A',work_url='https://www.douyin.com/video/123456'),WorkArchiveRecord(source_id='b',title='B',work_url='https://www.douyin.com/video/123456'))
+        self.assertEqual(len(self.rows),2)
+    def test_all_rows_preflight_before_any_row_write(self):
+        with self.assertRaises(ValueError):self.save(WorkArchiveRecord(title='A'),WorkArchiveRecord())
+        self.assertEqual(self.calls,[])
+    def test_cancel_empty_management_does_not_claim_created(self):
+        with self.assertRaisesRegex(ValueError,'已停止'):
+            s.save_records((),self.selection,store=self.store,cancelled=lambda:True)
+        self.assertEqual(self.calls,[])
+
+    def test_cancel_zero_write(self):
+        result=s.save_records((WorkArchiveRecord(title='A'),),self.selection,store=self.store,cancelled=lambda:True)
+        self.assertEqual(result.row_cancelled,1);self.assertEqual(self.calls,[])
 
 
 class HomepageBatchTests(unittest.TestCase):
@@ -102,9 +445,122 @@ class HomepageBatchTests(unittest.TestCase):
         return {'records':rows}
     def save(self,records=None):
         return s.save_records(records or self.records,self.selection,store=self.store,cancelled=lambda:self.cancel)
+    def test_new_62_no_search_one_batch(self):
+        result=self.save();self.assertTrue(result.complete)
+        self.assertEqual(len(self.calls),1)
+        self.assertEqual(len(self.calls[0][2]['json']['records']),62)
+    def test_reordered_batch_links_each_image_to_its_work_and_retries_only_the_failed_cell(self):
+        from PIL import Image
+        root = Path(self.tmp.name) / 'data'
+        images = root / 'collection/covers/douyin'
+        images.mkdir(parents=True)
+        self.fields.append(field('cover', '封面', 17))
+        self.target['field_map'].update(m.suggest_mapping(self.fields)[0])
+        self.reverse = True
+        records, uploads = [], {}
+        for original, color in zip(self.records, ('red', 'blue')):
+            path = images / (color + '.png')
+            Image.new('RGB', (2, 2), color).save(path)
+            uploads[path.read_bytes()] = color
+            records.append(replace(original, cover_local_path='douyin/' + path.name))
+        linked = []
+        def api(method, endpoint, token, **kwargs):
+            if 'batch_update?' in endpoint:
+                row = kwargs['json']['records'][0]
+                linked.append(row)
+                if len(linked) == 2:
+                    raise feishu.FeishuApiError(1254000, '模拟写表失败')
+            return self.api(method, endpoint, token, **kwargs)
+        with patch('src.core.models_manager.app_data_dir', return_value=root), \
+                patch.object(feishu, '_upload_bitable_image_once', side_effect=lambda *args, **kwargs:uploads[args[-1]]) as upload, \
+                patch.object(feishu, '_api', side_effect=api):
+            self.assertEqual(self.save(records).attachment_failed, 1)
+            self.assertTrue(self.save(records).complete)
+            self.assertEqual(upload.call_count, 2)
+            self.assertEqual(len(linked), 3)
+            self.assertEqual(linked[1], linked[2])
+            colors = {row['原作品链接']['link']:row['封面'][0]['file_token'] for row in self.remote.values()}
+            self.assertEqual(colors, {records[0].work_url:'red', records[1].work_url:'blue'})
+    def test_existing_bulk_search_updates_and_preserves_manual_cells(self):
+        self.selection['mode']='existing'
+        self.remote['old']={'原作品链接':{'link':self.records[0].work_url},'主题':'manual'}
+        result=self.save();self.assertTrue(result.complete);self.assertEqual(result.updated,1)
+        self.assertEqual(self.remote['old']['主题'],'manual');self.assertEqual(len(self.remote),62)
+        self.assertEqual(sum(p.endswith('/records/search') for _,p,_ in self.calls),2)
+        self.assertEqual(sum('batch_' in p for _,p,_ in self.calls),2)
+    def test_reordered_create_response_maps_by_work_link(self):
+        self.reverse=True;self.save()
+        for record in self.records:
+            receipt=self.store.read(s._receipt_key('A','APP/TABLE',record))
+            self.assertEqual(self.remote[receipt['record_id']]['标题'],record.title)
+    def test_missing_response_marks_whole_batch_uncertain_no_repeat(self):
+        self.incomplete=True;result=self.save()
+        self.assertEqual(result.row_unconfirmed,62);count=len(self.calls)
+        self.save();self.assertEqual(len(self.calls),count)
+    def test_definite_failure_can_retry(self):
+        self.fail=feishu.FeishuApiError(1254000,'写入失败')
+        self.assertEqual(self.save().row_failed,62)
+        self.fail=None;self.assertTrue(self.save().complete);self.assertEqual(len(self.remote),62)
+    def test_copy_retry_never_duplicates(self):
+        self.selection['repeat_mode']='copy';self.save();self.save()
+        self.assertEqual(len(self.remote),62)
+    def test_resumed_new_target_must_search(self):
+        with patch.object(s,'_create_table',return_value=self.target):self.save()
+        self.assertEqual(sum(p.endswith('/records/search') for _,p,_ in self.calls),2)
+    def test_duplicate_remote_work_not_overwritten(self):
+        self.selection['mode']='existing'
+        for rid in ['x','y']:self.remote[rid]={'原作品链接':{'link':self.records[0].work_url},'主题':'manual'}
+        result=self.save();self.assertEqual(result.row_failed,1)
+        self.assertEqual(self.remote['x']['主题'],'manual');self.assertNotIn('标题',self.remote['x'])
+    def test_repeated_update_uses_batch_read_and_one_write(self):
+        self.save();self.calls.clear();self.selection['operation_id']='two'
+        result=self.save(tuple(replace(r,like_count=999) for r in self.records))
+        self.assertTrue(result.complete);self.assertEqual(result.updated,62)
+        self.assertEqual(len(self.calls),2)
+    def test_deleted_saved_row_not_recreated(self):
+        self.save();del self.remote['r0'];self.selection['operation_id']='two'
+        result=self.save();self.assertEqual(result.row_failed,1);self.assertEqual(len(self.remote),61)
+    def test_cancel_between_batches_preserves_completed(self):
+        from src.core import feishu_save_batch as batch
+        original=self.api
+        def cancel(*a,**kw):
+            result=original(*a,**kw)
+            if 'batch_create' in a[1]:self.cancel=True
+            return result
+        with patch.object(batch,'BATCH_SIZE',30),patch.object(feishu,'_api',side_effect=cancel):result=self.save()
+        self.assertEqual((result.row_success,result.row_cancelled),(30,32))
+    def test_failed_second_batch_retry_does_not_repeat_first(self):
+        from src.core import feishu_save_batch as batch
+        original=self.api
+        def fail(*a,**kw):
+            if 'batch_create' in a[1] and len(self.remote)>=30:raise feishu.FeishuApiError(1254000,'失败')
+            return original(*a,**kw)
+        with patch.object(batch,'BATCH_SIZE',30),patch.object(feishu,'_api',side_effect=fail):result=self.save()
+        self.assertEqual((result.row_success,result.row_failed),(30,32))
+        self.assertTrue(self.save().complete);self.assertEqual(len(self.remote),62)
+    def test_search_pagination_loop_stops_before_writes(self):
+        self.selection['mode']='existing'
+        with patch.object(feishu,'_api',return_value={'items':[],'has_more':True,'page_token':'same'}):
+            with self.assertRaisesRegex(ValueError,'分页异常'):self.save()
+        self.assertEqual(len(self.remote),0)
+    def test_cancel_after_search_writes_nothing(self):
+        self.selection['mode']='existing';original=self.api
+        def cancel(*a,**kw):
+            result=original(*a,**kw);self.cancel=True;return result
+        with patch.object(feishu,'_api',side_effect=cancel):result=self.save()
+        self.assertEqual(result.row_cancelled,62);self.assertEqual(len(self.remote),0)
 
 
 class DocumentTests(unittest.TestCase):
+    def test_long_body_is_not_truncated_and_lists_headings_links(self):
+        text='# 标题\n- 要点\n正文'+('甲'*10000)+'\n[链接](https://example.com)'
+        blocks=docs.document_blocks(WorkArchiveRecord(transcript_text=text))
+        self.assertEqual(blocks[0]['block_type'],3);self.assertEqual(blocks[1]['block_type'],12)
+        content=''.join(el['text_run']['content'] for b in blocks for k,v in b.items() if isinstance(v,dict) for el in v.get('elements',[]))
+        self.assertEqual(content.count('甲'),10000)
+        self.assertEqual(blocks[-1]['text']['elements'][0]['text_run']['text_element_style']['link']['url'],'https://example.com')
+    def test_no_transcript_no_blank_doc(self):
+        with self.assertRaises(ValueError):docs.document_blocks(WorkArchiveRecord(title='A'))
     def test_remote_edits_are_zero_write(self):
         with tempfile.TemporaryDirectory() as root:
             store=s.SaveStore(Path(root)/'receipts');record=WorkArchiveRecord(source_id='local',title='A',transcript_text='正文')
@@ -121,6 +577,32 @@ class SaveBoundaryTests(unittest.TestCase):
     setUp = SaveTests.setUp
     api = SaveTests.api
     save = SaveTests.save
+    def test_new_table_invalid_row_does_not_create_base(self):
+        self.selection.update(mode='new',template_id='topic')
+        with patch.object(s,'_create_table') as create:
+            with self.assertRaises(ValueError):self.save(WorkArchiveRecord())
+            create.assert_not_called()
+    def test_add_columns_invalid_row_does_not_change_schema(self):
+        self.selection.update(add_fields=['description'],schema_fingerprint=m.schema_fingerprint(FIELDS))
+        with self.assertRaises(ValueError):self.save(WorkArchiveRecord())
+        self.assertEqual(self.calls,[])
+    def test_not_sent_can_retry(self):
+        record=WorkArchiveRecord(source_id='a',title='A')
+        with patch.object(feishu,'_api',side_effect=feishu.FeishuTransportError(retryable_not_sent=True,uncertain=False,message='未发出')):
+            self.assertEqual(self.save(record).row_failed,1)
+        self.assertTrue(self.save(record).complete);self.assertEqual(len(self.rows),1)
+    def test_cancelled_attachment_cannot_report_complete(self):
+        fields=FIELDS+[field('media','音视频附件',17)]
+        self.selection['field_map']=m.suggest_mapping(fields)[0]
+        with patch.object(s,'table_fields',return_value=fields):
+            result=s.save_records((WorkArchiveRecord(title='A',media_local_path='/fake/managed.mp4'),),self.selection,store=self.store,cancelled=lambda:bool(self.rows))
+        self.assertEqual(result.row_success,1);self.assertEqual(result.attachment_failed,1);self.assertFalse(result.complete)
+    def test_account_targets_roundtrip_separately(self):
+        from src.config import _normalize_feishu_storage
+        data={'feishu_table_targets':[dict(target_id='one',name='A',url='https://my.feishu.cn/base/A?table=T',account_id='first',field_map={'title':{'field_id':'f','type':1}}),dict(target_id='two',name='B',url='https://my.feishu.cn/base/A?table=T',account_id='second')]}
+        _normalize_feishu_storage(data)
+        self.assertEqual(len(data['feishu_table_targets']),2)
+        self.assertEqual(data['feishu_table_targets'][0]['field_map']['title']['field_id'],'f')
 
 
 class DocumentWriteTests(unittest.TestCase):

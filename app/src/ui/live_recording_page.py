@@ -826,7 +826,7 @@ class LiveRecordingPage(QWidget):
         if not self.controller.connected:
             return self.controller.connection_message or '登录服务连接尚未就绪，请等待启动准备完成；持续未就绪时请重新打开 Lulu。'
         if self.collection_busy():
-            return '请先结束当前主页采集，再更改登录。'
+            return '请先结束当前采集，再更改登录。'
         if self._credential_pending:
             return '正在保存或清除登录信息，请等待完成。'
         # Page snapshots stop when this page is hidden. The controller keeps
@@ -841,7 +841,7 @@ class LiveRecordingPage(QWidget):
         if self.controller.closing:
             return 'Lulu 正在结束任务，请等待保存完成后重试。'
         if self.collection_busy():
-            return '请先结束当前主页采集，再重试。'
+            return '请先结束当前采集，再重试。'
         if self._credential_pending:
             return '正在保存或清除登录信息，请等待完成。'
         if self.controller.login_worker:
@@ -889,7 +889,7 @@ class LiveRecordingPage(QWidget):
         label, saved = self.login_state()
         self.browser_login.setEnabled(not busy and not self._login_cancelled and not self._collection_login)
         self.browser_login.setText('正在更新登录…' if self._credential_pending else '正在取消…' if worker and self._login_cancelled
-            else '主页采集正在登录' if self._collection_login else '取消登录' if worker
+            else '采集工作台正在登录' if self._collection_login else '取消登录' if worker
             else '重新登录' if label != '未登录' else '登录账号')
         self.connection_title.setText('正在更新登录' if self._credential_pending else '等待扫码登录' if worker else label)
         self.save_credential.setEnabled(not busy and not worker)
@@ -910,13 +910,20 @@ class LiveRecordingPage(QWidget):
             return
         self._start_browser_login()
 
+    def collection_account_status(self):
+        label, _ = self.login_state()
+        return dict(loginLabel=label, loginActive=self._collection_login,
+                    loginBusy=bool(self.controller.login_worker or self._credential_pending),
+                    loginSaving=self._credential_pending, loginBlockReason=self.collection_login_blocked(),
+                    readBlockReason=self.collection_retry_blocked())
+
     def collection_browser_login(self, browser_path, feedback, *, cancel=False):
         if cancel:
             if self._credential_pending:
                 feedback('正在保存或清除登录信息，开始处理后无法取消。')
                 return False
             if not self._collection_login or self._login_cancelled:
-                feedback('当前没有可取消的主页登录，或正在取消，请稍后查看状态。')
+                feedback('当前没有可取消的采集登录，或正在取消，请稍后查看状态。')
                 return False
             feedback('正在取消登录…')
             self._cancel_browser_login()

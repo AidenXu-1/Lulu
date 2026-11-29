@@ -39,7 +39,10 @@ class ExtractionOutputTests(unittest.TestCase):
                     self.assertEqual(bool(result.text),'text' in selected)
                     self.assertEqual(set(result.meta['extraction_assets']),set(selected)-{'text'})
                     self.assertEqual(result.meta['extraction_errors'],[])
-                    for file in result.meta['extraction_assets'].values():self.assertTrue(Path(file).is_file())
+                    self.assertEqual(result.meta.get('extraction_asset_sha256', {}), {
+                        key: hashlib.sha256(Path(file).read_bytes()).hexdigest()
+                        for key, file in result.meta['extraction_assets'].items()
+                    })
                     self.assertEqual(self.video.read_bytes(),b'video fixture')
     def test_subtitles_do_not_skip_requested_video(self):
         with patch.object(extraction,'download_video',side_effect=self.download) as video,patch.object(extraction.pipeline,'transcribe_source') as text,patch('src.core.subtitles.fetch_from_link',return_value=Transcript(text='已有字幕')):

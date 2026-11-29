@@ -14,7 +14,7 @@ import math
 import os
 from pathlib import Path
 import stat
-from typing import Iterable
+from typing import BinaryIO, Iterable
 
 from .bitable_media import (
     BitableMediaCandidate,
@@ -87,6 +87,66 @@ def format_transcript_for_export(transcript: object) -> str:
     return "\n".join(lines) if has_timestamp and lines else plain
 
 
+def _manuscript_work_key(entry, urls):
+    from .router import detect_link
+    from urllib.parse import urlsplit
+
+    keys, platforms = set(), set()
+    old_short_link = False
+    for source in dict.fromkeys((entry.get("source_url"), entry.get("source"))):
+        if not source:
+            continue
+        identity = detect_link(source)
+        if identity.kind == "homepage" or identity.reason_code == "ambiguous_link":
+            return None
+        if identity.platform != "unknown":
+            platforms.add(identity.platform)
+        if identity.kind == "work":
+            keys.add(f"{identity.platform}:{identity.extracted_id}")
+        else:
+            candidates = urls.get(source, set())
+            keys.update(candidates)
+            if identity.platform == "douyin" and urlsplit(identity.canonical_url).hostname == "v.douyin.com":
+                old_short_link = True
+    platform, work = entry.get("cover_platform"), entry.get("cover_work_id")
+    if platform and work and (keys or old_short_link):
+        keys.add(f"{platform}:{work}")
+    if len(keys) == 1:
+        key = keys.pop()
+        if not platforms or platforms == {key.partition(":")[0]}:
+            return key
+    return None
+
+
+def saved_transcripts_for(items: Iterable[CollectedItem]) -> dict[str, str]:
+    """Match the newest available manuscript to each selected work, on its own platform."""
+    from .. import library
+
+    wanted = set()
+    urls = {}
+    for item in items:
+        if item.stable_key:
+            wanted.add(item.stable_key)
+            if item.work_url:
+                urls.setdefault(item.work_url, set()).add(item.stable_key)
+    matched = {}
+    for entry in sorted(library.list_entries(), key=lambda e: e.get("created_at") or "", reverse=True):
+        if not wanted:
+            break
+        if entry.get("kind") != "transcript":
+            continue
+        key = _manuscript_work_key(entry, urls)
+        if key not in wanted:
+            continue
+        transcript = library.load(entry["id"])
+        text = (format_transcript_for_export(transcript) if transcript and transcript.has_timestamps
+                else library.load_text(entry["id"]))
+        if text:
+            matched[key] = text
+            wanted.remove(key)
+    return matched
+
+
 def _transcript_value(
     item: CollectedItem,
     transcripts: dict | None,
@@ -99,6 +159,10 @@ def _transcript_value(
         if value:
             return str(value)
     return ""
+
+
+class ManagedCoverMissing(ValueError):
+    """An already uploaded image can still be linked when its local copy is gone."""
 
 
 def _managed_cover_file(
@@ -194,7 +258,7 @@ def _managed_cover_file(
         before = os.stat(filename, dir_fd=current_fd, follow_symlinks=False)
         if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
             return None
-        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
         file_fd = os.open(filename, flags, dir_fd=current_fd)
         descriptors.append(file_fd)
         opened = os.fstat(file_fd)
@@ -245,7 +309,7 @@ def _managed_cover_file(
                 chunks.append(chunk)
                 remaining -= len(chunk)
             payload = b"".join(chunks)
-            if not payload or len(payload) > limit:
+            if len(payload) != opened.st_size:
                 return None
         final_file = os.stat(filename, dir_fd=current_fd, follow_symlinks=False)
         if (
@@ -255,9 +319,14 @@ def _managed_cover_file(
             != (opened.st_dev, opened.st_ino)
             or final_file.st_size != opened.st_size
             or final_file.st_mtime_ns != opened.st_mtime_ns
+            or final_file.st_ctime_ns != opened.st_ctime_ns
         ):
             return None
         return configured_root / relative, payload
+    except FileNotFoundError:
+        if read_limit is not None:
+            raise ManagedCoverMissing("cover_file_rejected") from None
+        return None
     except (OSError, RuntimeError, ValueError):
         return None
     finally:
@@ -334,12 +403,16 @@ def to_csv_string(items: Iterable[CollectedItem], transcripts: dict | None = Non
     return buf.getvalue()
 
 
-def write_csv(items: Iterable[CollectedItem], dst: str | Path,
-              transcripts: dict | None = None) -> Path:
-    """导出 CSV 到 dst(UTF-8 BOM,Excel 友好)。返回路径。"""
-    dst = Path(dst)
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    dst.write_text(to_csv_string(items, transcripts), encoding="utf-8-sig", newline="")
+def write_csv(items: Iterable[CollectedItem], dst: str | Path | BinaryIO,
+              transcripts: dict | None = None) -> Path | BinaryIO:
+    """Write UTF-8 CSV with a BOM to a file or an already open binary stream."""
+    data = to_csv_string(items, transcripts)
+    if isinstance(dst, (str, os.PathLike)):
+        dst = Path(dst)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(data, encoding="utf-8-sig", newline="")
+    else:
+        dst.write(data.encode("utf-8-sig"))
     return dst
 
 
@@ -431,20 +504,24 @@ def to_bitable_records(items: Iterable[CollectedItem], transcripts: dict | None 
 
 
 def _cover_payload_mime(path: Path, data: bytes) -> str:
-    suffix = path.suffix.casefold()
-    expected = _BITABLE_COVER_TYPES.get(suffix, "")
-    if expected == "image/jpeg" and data.startswith(b"\xff\xd8\xff"):
-        return expected
-    if expected == "image/png" and data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return expected
-    if (
-        expected == "image/webp"
-        and len(data) >= 12
-        and data.startswith(b"RIFF")
-        and data[8:12] == b"WEBP"
-    ):
-        return expected
-    return ""
+    from .cover import _CoverFailure, _validate_image
+    try:
+        detected, _ = _validate_image(data)
+    except _CoverFailure:
+        return ""
+    return detected if _BITABLE_COVER_TYPES.get(path.suffix.casefold()) == detected else ""
+
+
+def read_bitable_cover(relative_path: str) -> tuple[Path, str, bytes]:
+    """Freeze one managed image. The path supplies its name, never a second read."""
+    managed = _managed_cover_file(relative_path, read_limit=_BITABLE_COVER_MAX_BYTES)
+    if managed is None or managed[1] is None:
+        raise ValueError("cover_file_rejected")
+    path, data = managed
+    mime = _cover_payload_mime(path, data)
+    if not mime:
+        raise ValueError("cover_type_mismatch")
+    return path, mime, data
 
 
 def _cover_issue(
@@ -489,17 +566,10 @@ def prepare_bitable_export(
         if not item.cover_local_path:
             skipped.append(_cover_issue(item, record_index, "cover_path_missing"))
             continue
-        managed = _managed_cover_file(
-            item.cover_local_path,
-            read_limit=_BITABLE_COVER_MAX_BYTES,
-        )
-        if managed is None or managed[1] is None:
-            skipped.append(_cover_issue(item, record_index, "cover_file_rejected"))
-            continue
-        path, data = managed
-        mime_type = _cover_payload_mime(path, data)
-        if not mime_type:
-            skipped.append(_cover_issue(item, record_index, "cover_type_mismatch"))
+        try:
+            path, mime_type, data = read_bitable_cover(item.cover_local_path)
+        except ValueError as exc:
+            skipped.append(_cover_issue(item, record_index, str(exc)))
             continue
         identity = item.stable_key or f"row-{record_index + 1}"
         digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
@@ -526,29 +596,52 @@ def prepare_bitable_export(
     )
 
 
-def write_xlsx(items: Iterable[CollectedItem], dst: str | Path,
-               transcripts: dict | None = None) -> Path:
-    """导出真·Excel(.xlsx):表头加粗、列宽合理、转录文稿列自动换行。返回路径。"""
+def xlsx_content_hash(payload: bytes) -> str:
+    """Compare Lulu workbooks across saves without their ZIP or document timestamps."""
+    from xml.etree import ElementTree
+    from zipfile import ZipFile
+
+    digest = hashlib.sha256()
+    with ZipFile(io.BytesIO(payload)) as book:
+        for name in sorted(book.namelist()):
+            with book.open(name) as member:
+                if name == "docProps/core.xml":
+                    root = ElementTree.parse(member).getroot()
+                    for field in ("created", "modified"):
+                        stamp = root.find("{http://purl.org/dc/terms/}" + field)
+                        if stamp is not None:
+                            stamp.text = ""
+                    part = hashlib.sha256(ElementTree.tostring(root))
+                else:
+                    part = hashlib.file_digest(member, "sha256")
+            digest.update(name.encode("utf-8") + b"\0" + part.digest())
+    return digest.hexdigest()
+
+
+def write_xlsx(items: Iterable[CollectedItem], dst: str | Path | BinaryIO,
+               transcripts: dict | None = None) -> Path | BinaryIO:
+    """Write an Excel workbook to a file or an already open binary stream."""
     from openpyxl import Workbook
     from openpyxl.styles import Font, Alignment
     from openpyxl.utils import get_column_letter
 
-    dst = Path(dst)
-    dst.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(dst, (str, os.PathLike)):
+        dst = Path(dst)
+        dst.parent.mkdir(parents=True, exist_ok=True)
     wb = Workbook()
     ws = wb.active
     ws.title = "采集结果"
     ws.append(HEADERS)
     for cell in ws[1]:
         cell.font = Font(bold=True)
-    for it in items:
+    for row_index, it in enumerate(items, start=2):
         values = _row(it, transcripts)
         if any(isinstance(value, str) and len(value) > 32767 for value in values):
             raise ValueError('文字超过 Excel 单格 32767 字符上限，请改用 CSV 导出；未生成截断文件')
         ws.append(values)
-        for cell, value in zip(ws[ws.max_row], values):
+        for column, value in enumerate(values, start=1):
             if isinstance(value, str):
-                cell.data_type = 's'
+                ws.cell(row_index, column).data_type = 's'
     widths = [14, 40, 12, 8, 8, 8, 8, 8, 36, 36, 60, 24, 48]
     for i, w in enumerate(widths, start=1):
         ws.column_dimensions[get_column_letter(i)].width = w
@@ -556,5 +649,5 @@ def write_xlsx(items: Iterable[CollectedItem], dst: str | Path,
     for row in ws.iter_rows(min_row=2, min_col=11, max_col=11):  # 转录文稿列
         row[0].alignment = wrap
     ws.freeze_panes = "A2"  # 冻结表头
-    wb.save(str(dst))
+    wb.save(dst)
     return dst

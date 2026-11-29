@@ -35,9 +35,8 @@ MAX_ZIP_PATH_DEPTH = 32
 MAX_SYMLINK_DEPTH = 8
 KEY_ID = "lulu-update-rsa3072-2026-07"
 CHECK_INTERVAL_SECONDS = 86400
-# Earlier production clients launch an installer with a normal-exit race.
-# This semantic version boundary also works in their existing signed manifest.
-MINIMUM_AUTO_UPDATE_VERSION = "4.1.6"
+# Keep the supported upgrade boundary from the signed production release.
+MINIMUM_AUTO_UPDATE_VERSION = "4.2.1"
 MANUAL_DOWNLOAD_URL = f"https://github.com/{CANONICAL_RELEASE_REPOSITORY}/releases/latest"
 # Only helpers advertising this flag may use the longer GUI preparation budget.
 # Already-installed helpers still roll back after 45 seconds.

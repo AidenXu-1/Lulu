@@ -68,7 +68,13 @@ def projection(store, conversation_id, *, document=None, references=None, connec
         if m['role'] == 'status':
             continue
         if m['role'] == 'tool' and m['payload'].get('results'):
-            messages.append(history_message(m))
+            record = history_message(m)
+            # An explicitly selected skill is read locally, before the model
+            # responds. Attach its receipt to the user's message as context.
+            if not m['payload'].get('calls') and messages and messages[-1]['role'] == 'user':
+                messages[-1]['content'] += '\n\n' + record['content']
+            else:
+                messages.append(record)
             continue
         # Latest references are already in the scope above. Historical source
         # text remains useful context, but opaque ids and revision coordinates

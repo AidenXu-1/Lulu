@@ -47,6 +47,27 @@ class ConversationsTests(unittest.TestCase):
         self.assertEqual([m['role'] for m in messages],['user','assistant'])
         self.assertIn('当前作用对象',context.projection(self.service.store,chat['id'])['system'])
 
+    def test_explicit_proofread_keeps_the_request_as_the_last_user_message(self):
+        received = []
+
+        def generate(config, system, messages, **kwargs):
+            received.append(messages)
+            if messages[-1]['role'] != 'user':
+                raise RuntimeError('fixture does not accept a request ending with assistant')
+            return dict(text='建议将「己经」改为「已经」。', calls=[], usage={})
+
+        runner, chat = self.runner(generate)
+        for request_id in ('proofread-first', 'proofread-followup'):
+            result = self.wait(runner, runner.start(chat['id'], request_id, '/lulu-proofread')['job_id'])
+            self.assertEqual(result['state'], 'succeeded', result)
+            self.assertEqual(result['result']['text'], '建议将「己经」改为「已经」。')
+            self.assertIn('/lulu-proofread', received[-1][-1]['content'])
+            self.assertIn('保留专名、数字、链接', received[-1][-1]['content'])
+        self.assertEqual([m['role'] for m in received[1]], ['user', 'assistant', 'user'])
+        records = self.service.store.messages(chat['id'])
+        self.assertEqual([m['role'] for m in records], ['user', 'tool', 'assistant'] * 2)
+        self.assertTrue(all('错别字校正' in m['content'] for m in records if m['role'] == 'tool'))
+
 
     def test_generated_edits_wait_for_explicit_apply(self):
         def generate(*a,**kw):

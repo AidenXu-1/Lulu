@@ -10,7 +10,7 @@ window.LuluSelect = (() => {
   let typeTime = 0;
   let typeOwner = null;
   let scrollFrame = 0;
-  const reduce = () => matchMedia('(prefers-reduced-motion: reduce)').matches || document.body.classList.contains('keyboard-mode');
+  const reduce = () => matchMedia('(prefers-reduced-motion: reduce)').matches || document.documentElement.classList.contains('reduce-motion') || document.body.classList.contains('keyboard-mode');
   const svg = path => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${path}"></path></svg>`;
   const caret = svg('M6 9l6 6 6-6');
   const check = svg('M5 12l4 4L19 6');

@@ -271,7 +271,7 @@ class VoiceLibraryController(QObject):
         adopt_dialog(d, accessible_name=title)
         d.setWindowTitle(title)
         d.setStyleSheet(library_style(self.c))
-        d.resize(min(540, max(360, self.dialog.width() - 32)), 410)
+        d.resize(min(540, max(360, self.dialog.surface.width() - 32)), 410)
         layout = QVBoxLayout(d)
         layout.setContentsMargins(24, 22, 24, 22)
         layout.setSpacing(12)

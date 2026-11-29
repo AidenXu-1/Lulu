@@ -47,6 +47,21 @@ def _uses_cocoa() -> bool:
         return False
 
 
+def set_native_view_opacity(widget, opacity: float) -> bool:
+    if not _uses_cocoa():
+        return False
+    try:
+        objc = ctypes.CDLL("/usr/lib/libobjc.dylib")
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+        objc.objc_msgSend.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_double]
+        objc.objc_msgSend.restype = None
+        objc.objc_msgSend(int(widget.winId()), objc.sel_registerName(b"setAlphaValue:"), opacity)
+        return True
+    except (TypeError, ValueError, RuntimeError, OSError):
+        return False
+
+
 def activate_regular_app() -> bool:
     """源码态 python 在 macOS 下显式注册成普通前台 App。
 

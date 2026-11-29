@@ -291,6 +291,179 @@ class ExtractionMainWindowTests(fixture.ExtractionWorkspaceTests):
                 self.assertNotEqual(first,second)
                 self.assertEqual(first.read_bytes(),b'original recording')
 
+    def test_metered_microphone_button_saves_once_and_cancel_discards_only_second_take(self):
+        import subprocess
+        import sys
+        if sys.platform != 'darwin':
+            self.skipTest('macOS native microphone')
+        from unittest.mock import Mock
+        from src.core.agent_workspace.batches import BatchService
+        from src.core.agent_workspace.service import WorkspaceService
+        from src.core.recording.audio_tools import _ffmpeg_exe
+        from src.ui import macos_metered_mic as mic
+        service = BatchService(None)
+        core = WorkspaceService(runtime=SimpleNamespace(expansion_batches=lambda: service))
+        self.main._workspace_batch_dispatcher = lambda operation, **kw: getattr(core, operation)(**kw)
+        sample = self.root / 'sample.m4a'
+        subprocess.run([_ffmpeg_exe(), '-v', 'error', '-f', 'lavfi', '-i',
+                        'sine=frequency=400:duration=0.4', str(sample)], check=True, timeout=10)
+        mic.NSBundle.bundleWithPath_('/System/Library/Frameworks/AVFAudio.framework').load()
+        paths = []
+        def start(path, delegate, channels):
+            path = Path(path)
+            path.write_bytes(sample.read_bytes())
+            paths.append(path)
+            capture = Mock()
+            capture.isRecording.return_value = True
+            capture.currentTime.return_value = .4
+            capture.peakPowerForChannel_.return_value = -18.
+            return capture
+        with patch.object(mic, '_start_capture', side_effect=start), patch.object(mic, 'QMediaDevices') as devices:
+            devices.defaultAudioInput.return_value.isNull.return_value = False
+            devices.defaultAudioInput.return_value.preferredFormat.return_value.channelCount.return_value = 1
+            click = lambda css: self.js(f"document.querySelector('{css}').click()")
+            meter = "document.querySelector('.d-track')?.dataset.step"
+            click('.d-primary')
+            self.until(lambda: self.js(meter) == '9')
+            click('.d-stop')
+            self.until(lambda: len(self.widget.batches.views) == 1)
+            saved = self.main.dual_recording.last_output
+            original = saved.read_bytes()
+            self.assertGreater(len(original), 64)
+            self.assertFalse(paths[0].exists())
+            click('.d-primary')
+            self.until(lambda: self.js(meter) == '9')
+            click('.d-cancel')
+            self.assertTrue(self.js("!document.querySelector('.d-confirm').hidden"))
+            click('.d-confirm button:last-child')
+            self.until(lambda: not paths[1].exists())
+            self.until(lambda: self.js("document.querySelector('.d-primary').textContent.includes('开始')"))
+            self.assertEqual(len(self.widget.batches.views), 1)
+            self.assertEqual(saved.read_bytes(), original)
+
+    def test_recording_button_unifies_active_state_and_timer(self):
+        if self.main.dual_recording is None:
+            return super().test_recording_button_unifies_active_state_and_timer()
+        deck = self.main.dual_recording
+        self.js("document.querySelector('.d-switch').click()")
+        self.until(lambda: deck.mask == 0)
+        click = lambda css: self.js(f"document.querySelector('{css}').click()")
+        click('.d-primary')
+        self.until(lambda: self.js("document.querySelector('#recTime').textContent") == '00:01')
+        before = self.js("document.querySelector('.d-primary').getBoundingClientRect().x")
+        click('.d-primary')
+        self.until(lambda: deck.phase == 'paused')
+        stop_at = deck.elapsed()
+        self.tick()
+        self.assertEqual(deck.elapsed(), stop_at)
+        self.assertTrue(self.main.has_active_work())
+        self.assertTrue(self.js("""(()=>{
+            const box=q=>document.querySelector(q).getBoundingClientRect();
+            const start=box('.d-primary'), clock=box('#recTime'), end=box('.d-stop');
+            const leftGap=clock.left-start.right, rightGap=end.left-clock.right;
+            return leftGap>=4 && Math.abs(leftGap-rightGap)<1 && start.top===end.top;
+        })()"""))
+        self.assertEqual(before, self.js("document.querySelector('.d-primary').getBoundingClientRect().x"))
+        click('.d-primary')
+        self.until(lambda: deck.phase == 'live')
+        self.tick()
+        self.assertGreater(deck.elapsed(), stop_at)
+        click('.d-primary')
+        self.until(lambda: deck.phase == 'paused')
+        click('.d-stop')
+        self.until(lambda: deck.phase == 'done')
+        self.assertTrue(deck.last_output.is_file())
+
+    def test_native_dual_inputs_route_independently_and_pause_excludes_time(self):
+        import array
+        import math
+        import shutil
+        import subprocess
+        import sys
+        from unittest.mock import Mock
+        if sys.platform != 'darwin':
+            self.skipTest('macOS capture routing')
+        from src.ui import macos_metered_mic as mic
+        from src.core.recording.audio_tools import _ffmpeg_exe
+
+        exe = _ffmpeg_exe()
+        tones = {}
+        for bit, hz in [(1, 420), (2, 940)]:
+            path = self.root / f'tone-{bit}.m4a'
+            subprocess.run([exe, '-v','error','-f','lavfi','-i', f'sine=frequency={hz}:duration=5',
+                            '-ar','48000',str(path)],check=True,timeout=15)
+            tones[bit] = path
+        starts = [0, 0]
+        def capture_mic(path, delegate, channels):
+            shutil.copyfile(tones[1], path)
+            origin = time.monotonic()
+            starts[0] += 1
+            dev = Mock()
+            dev.currentTime.side_effect = lambda: time.monotonic() - origin
+            dev.isRecording.return_value = True
+            dev.peakPowerForChannel_.return_value = -16
+            return dev
+        def capture_system(request):
+            shutil.copyfile(tones[2], request.output_path)
+            starts[1] += 1
+            dev = Mock()
+            dev.finish_workbench_part.return_value = time.monotonic()
+            dev.is_active.return_value = True
+            dev.input_level.return_value = 7
+            return dev
+        backend = Mock()
+        backend.start.side_effect = capture_system
+        deck = self.main.dual_recording
+        click = lambda css: self.js(f"document.querySelector('{css}').click()")
+        selectors = ['.d-track:nth-child(1) button', '.d-track:nth-child(2) button']
+        def toggle(bit, mask):
+            click(selectors[bit-1])
+            self.until(lambda: deck.mask == mask and not deck.busy)
+        probe = []
+        def segment(expected):
+            end = deck.elapsed() + .26
+            self.until(lambda: deck.elapsed() >= end)
+            probe.append((end - .15, expected))
+        with patch.object(mic, '_start_capture', side_effect=capture_mic), patch.object(mic, 'QMediaDevices') as devices, \
+                patch.object(self.main, '_ensure_system_audio_backend', return_value=backend), \
+                patch.object(self.main, '_queue_saved_recording') as queued:
+            devices.defaultAudioInput.return_value.isNull.return_value = False
+            devices.defaultAudioInput.return_value.preferredFormat.return_value.channelCount.return_value = 1
+            click('.d-primary')
+            self.until(lambda: deck.phase == 'live')
+            segment(1)
+            toggle(2, 3); segment(3)
+            toggle(1, 2); segment(2)
+            toggle(2, 0); segment(0)
+            click('.d-primary'); self.until(lambda: deck.phase == 'paused')
+            frozen = deck.elapsed()
+            toggle(1, 1)
+            stop = time.monotonic() + .55
+            self.until(lambda: time.monotonic() >= stop)
+            self.assertEqual(deck.elapsed(), frozen)
+            self.assertEqual(starts, [1,1])
+            click('.d-primary'); self.until(lambda: deck.phase == 'live')
+            segment(1)
+            click('.d-primary'); self.until(lambda: deck.phase == 'paused')
+            duration = deck.elapsed()
+            click('.d-stop'); self.until(lambda: deck.phase == 'done')
+            queued.assert_called_once_with(deck.last_output, '录音')
+            self.assertEqual(starts, [2,1])
+        pcm = array.array('h',subprocess.check_output([exe,'-v','error','-i',str(deck.last_output),
+                              '-ar','48000','-ac','1','-f','s16le','pipe:1']))
+        self.assertAlmostEqual(len(pcm)/48000, duration, delta=.025)
+        for at, mask in probe:
+            block = pcm[round(at*48000):round(at*48000)+4800]
+            self.assertEqual(len(block), 4800)
+            for bit, hz in [(1,420),(2,940)]:
+                a = sum(x * math.cos(2*math.pi*i*hz/48000) for i,x in enumerate(block))
+                b = sum(x * math.sin(2*math.pi*i*hz/48000) for i,x in enumerate(block))
+                magnitude = math.hypot(a,b)/len(block)
+                if mask & bit:
+                    self.assertGreater(magnitude, 300, (at, bit, magnitude))
+                else:
+                    self.assertLess(magnitude, 10, (at, bit, magnitude))
+
     def test_repeated_receipt_failure_only_retries_save_for_text_and_assets(self):
         from src.core import extraction
         from src.ui.extraction.widget import needs_result_save

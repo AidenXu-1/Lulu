@@ -97,6 +97,34 @@ class Bridge(QObject):
         if self.widget._pending_link is not None:
             text=self.widget._pending_link;self.widget._pending_link=None
             self.linkInput.emit(text)
+
+    @Slot(result='QVariantList')
+    def recordingLevels(self):
+        widget = self.widget
+        if widget.closing or not widget.isVisible():
+            return []
+        main = widget.main
+        deck = getattr(main, 'dual_recording', None)
+        if deck is not None:
+            return deck.meters()
+        if getattr(main, '_recording_busy', '') or getattr(main, '_recording_stop_retry', False):
+            return []
+        source = getattr(main, '_rec_active_source', main._rec_source)
+        result = []
+        for kind, attr in (('microphone', '_recorder_obj'), ('system_audio', '_system_rec_session')):
+            reader = getattr(getattr(main, attr, None), 'input_level', None)
+            if source not in (kind, 'mixed'):
+                result.append(0)
+            elif reader is None:
+                result.append(-2)
+            else:
+                try:
+                    result.append(reader())
+                except Exception:
+                    # A transient driver read must not interrupt saving or the other meter.
+                    result.append(-1)
+        return [*result, main._rec_elapsed]
+
     @Slot(str,str,str)
     def request(self, request_id, action, raw):
         if self.widget.closing: return
@@ -149,7 +177,8 @@ class ExtractionWorkspace(QWidget):
         self._drag_active=False
         self.view.dragStateChanged.connect(self._apply_drag_state)
         layout=QVBoxLayout(self);layout.setContentsMargins(0,0,0,0);layout.addWidget(self.view)
-        self.timer=QTimer(self);self.timer.setInterval(200);self.timer.timeout.connect(self.publish);self.timer.start()
+        self._last_tick_state = None
+        self.timer=QTimer(self);self.timer.setInterval(200);self.timer.timeout.connect(lambda: self.publish(timer_tick=True));self.timer.start()
         self.view.load(QUrl.fromLocalFile(str(ROOT/'index.html')))
 
     def _apply_drag_state(self, active):
@@ -208,7 +237,8 @@ class ExtractionWorkspace(QWidget):
                 break
             self._model_pending=None
             if epoch == self._model_epoch and rows is not None:
-                self._models=rows
+                if self._models != rows:
+                    self._models = rows
                 self._models_at=time.monotonic()
         from ...core.engines.providers import PRESETS
         if not self._models:
@@ -320,6 +350,7 @@ class ExtractionWorkspace(QWidget):
         dialog.refresh()
 
     def rows(self):
+        from ...core.agent_workspace.extraction_batches import interaction_counts
         result=[];groups={m.task_id:g for g in self.main.task_groups for m in g.members}
         now=time.monotonic()
         for task in self.main.tasks:
@@ -362,10 +393,11 @@ class ExtractionWorkspace(QWidget):
                 model=policy.engine_name if policy else self.main.cfg.engine_name,elapsed=self._elapsed.get(task.id,0),
                 readOnly=bool(getattr(task,'_core_view_only',False)),editableOutputs=task.kind=='link' and (policy is None or policy.origin=='single_link'),recovered=bool(paused or getattr(task,'_core_recovered_queue',False)),
                 savePending=needs_result_save(task),
+                stats=interaction_counts(meta.get('stats')) if task.kind=='link' else {},
                 documentId=task.library_id,hasDocument=has_document(task),assets=meta.get('extraction_assets',{}),hasResult=bool(has_document(task) or meta.get('extraction_assets'))))
         return result
 
-    def publish(self, force=False):
+    def publish(self, force=False, *, timer_tick=False):
         if not self.ready or self.closing:return
         self.batches.refresh()
         for tid in tuple(self._deleting):
@@ -377,22 +409,47 @@ class ExtractionWorkspace(QWidget):
         main=self.main
         recorder=getattr(main,'_recorder_obj',None)
         recording_busy=getattr(main,'_recording_busy','')
-        active_record=bool(recording_busy) or main._rec_elapsed_timer.isActive() or bool(recorder and recorder.is_recording()) or bool(getattr(main,'_mixed_pending_stop',False))
+        stop_retry = getattr(main, '_recording_stop_retry', False)
+        if not recording_busy and not stop_retry and getattr(main, '_mixed_pending_stop', False):
+            recording_busy = '正在保存录音'
+        active_record=bool(recording_busy) or stop_retry or main._rec_elapsed_timer.isActive() or bool(recorder and recorder.is_recording()) or bool(getattr(main,'_mixed_pending_stop',False))
+        deck = getattr(main, 'dual_recording', None)
+        deck_state = deck.view() if deck is not None else None
+        if deck is not None:
+            active_record = deck.active
+        current = getattr(main, 'current', None)
+        active_task = current[0] if current else None
+        undo = self.batches.undo_notice()
+        batch_error = ('任务列表暂未更新，已有任务和结果保留。' + self.batches.error
+                       if self.batches.error else self.batches.history_error)
+        tick_state = (self.batches.enabled, self.batches.supported, batch_error, undo,
+                      id(self._models), main.cfg.engine_name, main.cfg.recording_dir, main.cfg.media_dir,
+                      active_record, recording_busy, stop_retry, main._rec_source, deck_state,
+                      getattr(main,'_install_preparation_error',''), getattr(main,'_task_queue_store_failed',False),
+                      getattr(main,'_task_queue_sync_retry_pending',False), len(main.tasks), len(main.task_groups),
+                      getattr(active_task,'progress',None), getattr(active_task,'message',None),
+                      getattr(active_task,'_execution_stage',None),
+                      int(time.monotonic()) if self._started else None)
+        # Mutations and Core replies publish explicitly. An idle timer only
+        # services model checks, undo expiry, and the few live display values.
+        if timer_tick and tick_state == self._last_tick_state:
+            return
+        self._last_tick_state = tick_state
         task_ids={t.id for t in main.tasks}
         skipped_groups=[dict(id=str(g.id),name=g.name,
             members=[dict(name=m.title,reason=m.skipped_reason) for m in g.members if m.is_skipped])
             for g in main.task_groups if any(m.is_skipped for m in g.members)
             and not any(m.task_id in task_ids for m in g.members)]
         raw=json.dumps(dict(tasks=self.rows(),batches=self.batches.snapshot(),batchesEnabled=self.batches.enabled,
-            batchesSupported=self.batches.supported,batchError=self.batches.error,
-            batchUndo=self.batches.undo_notice(),
+            batchesSupported=self.batches.supported,batchError=batch_error,
+            batchUndo=undo,
             legacyBatchCount=self.batches.legacy_count,
             models=self._models,model=main.cfg.engine_name,
             startupError=getattr(main,'_install_preparation_error',''),
             queueSyncError=bool(getattr(main,'_task_queue_store_failed',False)),
             queueSyncPending=bool(getattr(main,'_task_queue_sync_retry_pending',False)),
             skippedGroups=skipped_groups,
-            recording=active_record,recordBusy=recording_busy,expanded=[str(g.id) for g in main.task_groups if g.expanded],
+            recording=active_record,recordDeck=deck_state,recordBusy=recording_busy,recordStopRetry=stop_retry,expanded=[str(g.id) for g in main.task_groups if g.expanded],
             source={'microphone':'麦克风','system_audio':'系统声音','mixed':'混录'}[main._rec_source],
             recordFolder=main.cfg.recording_dir,recSeconds=main._rec_elapsed),ensure_ascii=False)
         if raw!=self._last or force:self._last=raw;self.bridge.snapshot.emit(raw)
@@ -427,25 +484,30 @@ class ExtractionWorkspace(QWidget):
             'batch_folder':{'batch_id','index'},'batch_result':{'batch_id','index','key'},'batch_refresh':set()}
         batch_schemas['batch_restore']={'token'}
         batch_schemas['batch_new_text']={'batch_id','index'}
+        batch_schemas['batch_source']={'batch_id','index'}
+        batch_schemas['batch_result_stats']={'batch_id','index'}
         batch_schemas['batch_locate']={'batch_id','index'}
         if action in batch_schemas:
             if set(args)!=batch_schemas[action] or not self.batches.enabled:
                 raise ValueError('任务操作无效或任务服务尚未就绪')
             if action=='batch_restore':self.batches.restore(args['token'])
-            elif action=='batch_new_text':self.batches.new_text(args['batch_id'],args['index'])
+            elif action=='batch_new_text':return self.batches.new_text(args['batch_id'],args['index'])
+            elif action=='batch_source':self.batches.source(args['batch_id'],args['index'])
+            elif action=='batch_result_stats':return self.batches.result_stats(args['batch_id'],args['index'])
             elif action=='batch_locate':self.batches.locate(args['batch_id'],args['index'])
             elif action=='batch_refresh':self.batches.refresh(force=True)
             elif action=='batch_choices':return self.batches.configure_choices(args['batch_id'],args['index'],args['outputs'],args['prefer_subtitles'])
             elif action=='batch_choice':return self.batches.configure(args['batch_id'],args['index'],args['key'],args['value'])
-            elif action=='batch_model':self.batches.set_model(args['batch_id'],args['engine'])
+            elif action=='batch_model':return self.batches.set_model(args['batch_id'],args['engine'])
             elif action=='batch_control':return self.batches.control(args['batch_id'],args['action'],args['indices'],args['selected'])
             elif action=='batch_page':self.batches.page(args['batch_id'],args['offset'])
             elif action=='batch_select':self.batches.select(args['batch_id'],args['index'],args['selected'])
             elif action=='batch_folder':self.batches.folder(args['batch_id'],args['index'])
-            elif action=='batch_result':self.batches.result(args['batch_id'],args['index'],args['key'])
+            elif action=='batch_result':return self.batches.result(args['batch_id'],args['index'],args['key'])
             self.publish(force=True)
             return
         schemas={'cloud_batch':set(),'files':set(),'link':{'text'},'choice':{'ids','key','value'},'folder':{'kind','ids'},
+            'record_control':{'op','bit'} if args.get('op')=='input' else {'op'},
             'sync':set(),
             'start':{'ids'},'cancel':{'ids'},'delete':{'ids'},'expanded':{'id','expanded'},
             'undo_delete':set(),'record_source':{'value'},'record':set(),'record_cancel':set(),'model':{'id'},
@@ -536,12 +598,28 @@ class ExtractionWorkspace(QWidget):
             for group in main.task_groups:
                 if any(m.task_id==task.id for m in group.members):group.expanded=bool(args['expanded'])
             main._persist_task_queue()
+        elif action=='record_control':
+            deck = getattr(main, 'dual_recording', None)
+            if deck is None or args.get('op') not in ('input','start','pause','resume','finish','discard','play'):
+                raise ValueError('录音操作无效')
+            deck.apply(args['op'], args.get('bit'))
         elif action=='record_source':
             values={'麦克风':'microphone','系统声音':'system_audio','混录':'mixed'}
-            if args['value'] not in values or main._rec_elapsed_timer.isActive() or bool(getattr(main,'_recorder_obj',None) and main._recorder_obj.is_recording()):raise ValueError('录音时不能更改来源')
+            if (args['value'] not in values or getattr(main, '_recording_busy', '') or main._rec_elapsed_timer.isActive() or
+                    getattr(main, '_recording_stop_retry', False) or getattr(main, '_mixed_pending_stop', False) or
+                    bool(getattr(main, '_recorder_obj', None) and main._recorder_obj.is_recording())):
+                raise ValueError('录音时不能更改来源')
+            deck = getattr(main, 'dual_recording', None)
+            if deck is not None:
+                if deck.active: raise ValueError('请使用对应声源的录入开关')
+                deck.mask = {'麦克风':1, '系统声音':2, '混录':3}[args['value']]
             main._on_rec_source_selected(values[args['value']])
-        elif action=='record':main._toggle_record()
-        elif action=='record_cancel':main._cancel_recording()
+        elif action in ('record','record_cancel'):
+            deck = getattr(main, 'dual_recording', None)
+            if deck is not None:
+                deck.apply('discard' if action=='record_cancel' else 'finish' if deck.active else 'start')
+            elif action=='record': main._toggle_record()
+            else: main._cancel_recording()
         elif action=='model':
             item=next((m for m in self._models if m['id']==args['id']),None)
             if item is None:raise ValueError('模型不存在')

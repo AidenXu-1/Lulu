@@ -45,6 +45,80 @@ class ReleaseCrossReviewTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls): cls.app = QApplication.instance() or QApplication([])
 
+    def test_table_export_respects_file_changes_after_save_dialog(self):
+        class ExportWorker(DeferredWorker):
+            def setParent(self, owner): pass
+            def isInterruptionRequested(self): return False
+            def finish(self):
+                try:
+                    result = self.call()
+                except ValueError as exc:
+                    self.result.emit(False, str(exc))
+                else:
+                    self.result.emit(True, result)
+                self.finished.emit()
+
+        for fmt in ('csv', 'xlsx'):
+            for original, intervening in ((None, b'new'), (b'old', b'changed'), (b'old', None), (None, None)):
+                with self.subTest(fmt=fmt, original=original, intervening=intervening), TemporaryDirectory() as tmp:
+                    target = Path(tmp) / ('report.' + fmt)
+                    if original is not None:
+                        target.write_bytes(original)
+                    owner = NS(_export_pending=False, _shutting_down=False, _items_for=lambda *_: [])
+                    outcome = []
+                    def done(value=None, message=''):
+                        outcome.append((value, message))
+                    def write(items, stream, transcripts):
+                        stream.write(b'table')
+                        if intervening is not None:
+                            target.write_bytes(intervening)
+                    with patch('src.ui.approved_collection.QFileDialog.getSaveFileName', return_value=(str(target), '')), \
+                            patch('src.ui.approved_collection._CallWorker', ExportWorker), \
+                            patch('src.core.collect.export.saved_transcripts_for', return_value={}), \
+                            patch('src.core.collect.export.write_' + fmt, side_effect=write):
+                        ApprovedCollection._export(owner, done, id='id', keys=[], format=fmt)
+                        owner._export_worker.finish()
+                    if intervening is None:
+                        self.assertTrue(outcome[0][0]['saved'])
+                        self.assertEqual(target.read_bytes(), b'table')
+                    else:
+                        self.assertTrue(outcome[0][1])
+                        self.assertEqual(target.read_bytes(), intervening)
+                    self.assertEqual(list(Path(tmp).iterdir()), [target])
+
+    def test_table_export_retains_a_replacement_at_the_instant_of_publication(self):
+        from src.core.collect import table_file
+        with TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'report.xlsx'
+            target.write_bytes(b'original')
+            destination = table_file.TableDestination.selected(target, '.xlsx')
+            publish = table_file._rename
+            def race(fd, source, name, flag):
+                if target.read_bytes() == b'original':
+                    replacement = Path(tmp) / 'edited.xlsx'
+                    replacement.write_bytes(b'my edit')
+                    replacement.replace(target)
+                publish(fd, source, name, flag)
+            with patch.object(table_file, '_rename', side_effect=race), self.assertRaisesRegex(ValueError, '变化'):
+                destination.write(lambda stream: stream.write(b'table'))
+            self.assertEqual(target.read_bytes(), b'my edit')
+            self.assertEqual(list(Path(tmp).iterdir()), [target])
+
+    def test_csv_and_excel_writers_can_publish_through_the_pinned_file(self):
+        from openpyxl import load_workbook
+        from src.core.collect import export
+        from src.core.collect.table_file import TableDestination
+        with TemporaryDirectory() as tmp:
+            for suffix, write in (('.csv', export.write_csv), ('.xlsx', export.write_xlsx)):
+                path = Path(tmp) / ('report' + suffix)
+                TableDestination.selected(path, suffix).write(lambda temporary: write([], temporary, {}))
+                if suffix == '.xlsx':
+                    book = load_workbook(path)
+                    self.assertEqual(book.active['A1'].value, export.HEADERS[0])
+                    book.close()
+                else:
+                    self.assertTrue(path.read_text(encoding='utf-8-sig').startswith(export.HEADERS[0]))
+
     def test_late_feishu_preparation_cannot_open_after_record_switch(self):
         item = CollectedItem('1002', work_id='1002', title='乙作品', author_name='样例')
         for mode in ('different_record','away_and_back','shutdown'):
@@ -53,9 +127,10 @@ class ReleaseCrossReviewTests(unittest.TestCase):
                 owner = NS(status=QLabel(), cfg=NS(), _shutting_down=False,
                     _history_selection_generation=0,
                     _history_snapshot=NS(selected_record_id='乙',selected_record=NS(name='乙记录')),
-                    _checked_items=lambda: [item], _transcript_text_map=lambda: {},
+                    _checked_items=lambda: [item],
                     _open_feishu_save=lambda *args: shown.append(args))
-                with patch('src.ui.feishu_save_dialog._CallWorker', DeferredWorker):
+                with patch('src.ui.feishu_save_dialog._CallWorker', DeferredWorker), \
+                        patch('src.core.collect.export.saved_transcripts_for', return_value={}):
                     CollectionPage._on_export_bitable(owner)
                     if mode == 'different_record':
                         owner._history_snapshot=NS(selected_record_id='甲',selected_record=NS(name='甲记录'))
@@ -73,9 +148,10 @@ class ReleaseCrossReviewTests(unittest.TestCase):
         item = CollectedItem('1002', work_id='1002', title='乙作品', author_name='同一作者')
         owner = NS(status=QLabel(), cfg=NS(), _shutting_down=False,
             _history_snapshot=NS(selected_record_id='乙',selected_record=NS(name='乙记录')),
-            _checked_items=lambda: [item], _transcript_text_map=lambda: {},
+            _checked_items=lambda: [item],
             _open_feishu_save=lambda *args: shown.append(args))
-        with patch('src.ui.feishu_save_dialog._CallWorker', DeferredWorker):
+        with patch('src.ui.feishu_save_dialog._CallWorker', DeferredWorker), \
+                patch('src.core.collect.export.saved_transcripts_for', return_value={}):
             CollectionPage._on_export_bitable(owner)
             owner._feishu_prepare_worker.finish()
         self.assertIn('乙记录', shown[0][1])

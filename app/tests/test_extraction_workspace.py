@@ -71,6 +71,17 @@ class ExtractionWorkspaceFixture:
         self.widget.publish(force=True);self.until(lambda:self.js('tasks.length')==len(self.main.tasks))
 
 class ExtractionWorkspaceTests(ExtractionWorkspaceFixture,unittest.TestCase):
+    def test_stopping_device_can_be_retried_from_the_recording_card(self):
+        self.main._recording_stop_retry = True
+        self.widget.publish(force=True)
+        self.until(lambda:self.js('document.querySelector(".record-trigger").textContent.includes("重试停止")'))
+        self.assertFalse(self.js('document.querySelector(".record-trigger").disabled'))
+        self.js('document.querySelector(".record-trigger").click()')
+        self.until(lambda:'record' in self.main.calls)
+        self.main._recording_stop_retry = False
+        self.widget.publish(force=True)
+        self.until(lambda:self.js('document.querySelector(".record-trigger").textContent.includes("开始录音")'))
+
     def test_recording_prepare_and_save_show_busy_label_and_disable_repeated_start(self):
         for label in ('正在准备录音','正在保存录音','正在合并录音'):
             self.main._recording_busy=label;self.widget.publish(force=True)
@@ -190,6 +201,21 @@ class ExtractionWorkspaceTests(ExtractionWorkspaceFixture,unittest.TestCase):
         self.assertFalse(self.widget._deleting)
         self.assertEqual(task.state,TaskState.RUNNING)
 
+    def test_record_source_slider_follows_selection(self):
+        self.assertEqual(self.js('document.querySelector(".record-source").dataset.source'),'麦克风')
+        self.assertIn('cubic-bezier(0.22, 1, 0.36, 1)',self.js('getComputedStyle(document.querySelector(".record-source"),"::before").transitionTimingFunction'))
+        self.js('window.recordSourceGroup=document.querySelector(".record-source")')
+        self.js('setSource("系统声音")')
+        self.assertEqual(self.js('document.querySelector(".record-source").dataset.source'),'系统声音')
+        system_transform=self.js('getComputedStyle(document.querySelector(".record-source"),"::before").transform')
+        self.assertNotEqual(system_transform,'none')
+        self.until(lambda:self.main._rec_source=='system_audio')
+        self.assertTrue(self.js('recordSourceGroup===document.querySelector(".record-source")'))
+        self.js('setSource("混录")')
+        self.assertEqual(self.js('document.querySelector(".record-source").dataset.source'),'混录')
+        self.assertNotEqual(self.js('getComputedStyle(document.querySelector(".record-source"),"::before").transform'),system_transform)
+        self.until(lambda:self.main._rec_source=='mixed')
+        self.assertEqual(self.js('document.querySelector(".record-source").dataset.source'),'混录')
 
     def test_recording_button_unifies_active_state_and_timer(self):
         normal=self.js('getComputedStyle(document.querySelector(".record-trigger")).backgroundColor')
@@ -197,15 +223,119 @@ class ExtractionWorkspaceTests(ExtractionWorkspaceFixture,unittest.TestCase):
         with patch.object(self.main,'_recorder_obj',recorder,create=True):
             self.main._on_rec_tick(65)
             self.until(lambda:self.js('document.querySelector("#recTime")?.textContent')=='01:05')
-            self.assertIn('录制中',self.js('document.querySelector(".record-trigger").textContent'))
-            self.assertIn('正在录制 · 麦克风',self.js('document.querySelector(".live-record").textContent'))
-            self.assertNotEqual(self.js('getComputedStyle(document.querySelector(".record-trigger")).backgroundColor'),normal)
+            self.assertIn('结束并保存',self.js('document.querySelector(".record-trigger").textContent'))
+            self.assertEqual(self.js('document.querySelector(".metered-recorder h3").textContent'),'录音中')
+            self.assertEqual(self.js('getComputedStyle(document.querySelector(".record-trigger")).backgroundColor'),normal)
             self.main._on_rec_tick(66)
             self.until(lambda:self.js('document.querySelector("#recTime")?.textContent')=='01:06')
             self.assertIn('已录制01:06',self.js('document.querySelector(".record-trigger").getAttribute("aria-label")'))
         self.widget.publish(force=True)
         self.until(lambda:self.js('document.querySelector(".record-trigger").textContent.includes("开始录音")'))
 
+    def test_recording_transition_preserves_controls_focus_and_geometry(self):
+        self.add(12)
+        def layout():
+            return json.loads(self.js("""JSON.stringify((()=>{
+              const card=document.querySelector('.recorder'), btn=card.querySelector('.record-trigger');
+              const box=el=>{const {x,y,width,height}=el.getBoundingClientRect();return [x,y,width,height]};
+              return {boxes:[card,btn,card.querySelector('h3'),card.querySelector('time'),...card.querySelectorAll('.meter-label')].map(box),
+                      colors:[card,btn].map(el=>getComputedStyle(el).backgroundColor)};
+            })())"""))
+        for width in (1463, 683, 395):
+            with self.subTest(width=width):
+                self.widget.resize(width,925)
+                self.until(lambda:self.js('innerWidth') == width)
+                self.js("""window.inputAtStart=document.querySelector('#url');
+                    window.initialButton=document.querySelector('.record-trigger');
+                    inputAtStart.focus({preventScroll:true});inputAtStart.value='draft link';
+                    inputAtStart.setSelectionRange(2,5);""")
+                before=layout()
+                for phase, busy, live in [('preparing','正在准备录音',False),('live','',True),
+                                          ('saving','正在保存录音',True),('retry','',False),('idle','',False)]:
+                    self.main._recorder_obj=SimpleNamespace(is_recording=lambda:live,input_level=lambda:8)
+                    self.main._recording_busy=busy
+                    self.main._recording_stop_retry=phase=='retry'
+                    self.widget.publish(force=True)
+                    self.until(lambda:self.js("document.querySelector('.recorder').dataset.phase")==phase)
+                    self.assertEqual(before,layout())
+                    self.assertTrue(self.js("""initialButton===document.querySelector('.record-trigger') &&
+                        document.activeElement===inputAtStart && inputAtStart.selectionStart===2 && inputAtStart.selectionEnd===5"""))
+                self.assertTrue(self.js("""document.querySelectorAll('.record-option button:not([hidden])').length===3"""))
+                self.assertTrue(self.js("""Array.from(document.querySelectorAll('.record-option')).every(el=>{
+                    const cell=el.getBoundingClientRect(),label=el.querySelector('.meter-label').getBoundingClientRect();
+                    return label.left>=cell.left && label.right<=cell.right+1})"""))
+        if self.js("matchMedia('(prefers-reduced-motion: reduce)').matches"):
+            self.assertTrue(self.js("""['.rec-timing','.mix-option','.meter-track','.record-trigger-mark'].every(
+                s=>getComputedStyle(document.querySelector(s)).transitionDuration==='0s') &&
+                getComputedStyle(document.querySelector('.record-source'),'::before').transitionDuration==='0s'"""))
+
+    def test_recording_meters_keep_labels_fixed_and_poll_only_visible_selected_sources(self):
+        from unittest.mock import Mock
+        self.add(24)
+        mic, system = Mock(return_value=0), Mock(return_value=10)
+        self.main._recorder_obj = SimpleNamespace(is_recording=lambda: True, input_level=mic)
+        self.main._system_rec_session = SimpleNamespace(input_level=system)
+        steps = "Array.from(document.querySelectorAll('.meter-channel'), x => x.dataset.step || '').join(',')"
+        coords = """JSON.stringify(Array.from(document.querySelectorAll('.meter-label'), x => {
+            const {x:left,y:top}=x.getBoundingClientRect();return [left,top]}))"""
+        slashes = """Array.from(document.querySelectorAll('.meter-slash'),
+            x => getComputedStyle(x).display !== 'none').join(',')"""
+        self.widget.publish(force=True)
+        self.until(lambda: self.js(steps) == '0,')
+        baseline = self.js(coords)
+        self.assertEqual(self.js(slashes), 'false,true')
+        self.assertEqual(self.js("document.querySelector('.meter-label small').textContent"), '')
+        system.assert_not_called()
+        mic.return_value = -1
+        self.until(lambda: self.js("document.querySelector('.meter-label small').textContent") == '无输入信号')
+        self.assertEqual(self.js(coords), baseline)
+        for source, expected, crossed in [('mixed', '0,10', 'false,false'),
+                                          ('system_audio', ',10', 'true,false')]:
+            mic.return_value = 0
+            self.main._rec_source = self.main._rec_active_source = source
+            self.widget.publish(force=True)
+            self.until(lambda: self.js(steps) == expected)
+            self.assertEqual(self.js(coords), baseline)
+            self.assertEqual(self.js(slashes), crossed)
+        mic.reset_mock()
+        with patch.object(self.widget, 'rows', wraps=self.widget.rows) as rows:
+            system.return_value = 0
+            self.main._rec_elapsed += 1
+            self.until(lambda: self.js(steps) == ',0')
+            self.assertEqual(self.js("document.querySelectorAll('.meter-label small')[1].textContent"), '')
+            self.assertEqual(self.js(coords), baseline)
+            self.js("document.querySelector('.metered-recorder').style.display='none'")
+            def wait(ms):
+                loop = QEventLoop()
+                QTimer.singleShot(ms, loop.quit)
+                loop.exec()
+            wait(350)
+            count = system.call_count
+            wait(500)
+            self.assertEqual(system.call_count, count)
+            self.js("document.querySelector('.metered-recorder').style.display=''")
+            self.until(lambda: system.call_count > count)
+            mic.assert_not_called()
+            rows.assert_not_called()
+
+    def test_drag_hover_state_enters_leaves_and_drops(self):
+        from PySide6.QtCore import QMimeData,QUrl,QPoint,Qt
+        from PySide6.QtGui import QDragEnterEvent,QDragLeaveEvent,QDropEvent
+        media=self.root/'drag.wav';media.write_bytes(b'fixture')
+        mime=QMimeData();mime.setUrls([QUrl.fromLocalFile(str(media))])
+        enter=QDragEnterEvent(QPoint(10,10),Qt.CopyAction,mime,Qt.LeftButton,Qt.ControlModifier)
+        normal=self.js('getComputedStyle(document.querySelector("#dropzone")).backgroundColor')
+        self.widget.view.dragEnterEvent(enter)
+        self.until(lambda:self.js('document.querySelector("#dropzone").classList.contains("drag")'))
+        self.assertNotEqual(self.js('getComputedStyle(document.querySelector("#dropzone")).backgroundColor'),normal)
+        self.assertEqual(self.js('document.querySelector(".hintdrop").getBoundingClientRect().width>0'),True)
+        self.widget.view.dragLeaveEvent(QDragLeaveEvent())
+        self.until(lambda:not self.js('document.querySelector("#dropzone").classList.contains("drag")'))
+        self.widget.view.dragEnterEvent(enter)
+        self.until(lambda:self.js('document.querySelector("#dropzone").classList.contains("drag")'))
+        self.widget.view.dropEvent(QDropEvent(QPoint(10,10),Qt.CopyAction,mime,Qt.LeftButton,Qt.ControlModifier))
+        self.until(lambda:not self.js('document.querySelector("#dropzone").classList.contains("drag")'))
+        self.assertEqual(len(self.main.tasks),1)
 
     def test_native_actions_and_batch(self):
         self.js("setTaskFilter('batch')")
@@ -304,7 +434,7 @@ class ExtractionOverlayTests(ExtractionWorkspaceFixture,unittest.TestCase):
 
     def test_result_sheet_dismissal_focus_and_all_existing_actions(self):
         self.completed_result();self.open_result()
-        self.assertEqual(self.js('document.querySelectorAll(".result-assets button").length'),8)
+        self.assertEqual(self.js('document.querySelectorAll(".result-assets button:enabled").length'),8)
         self.assertTrue(self.js('document.querySelector("#main").inert'))
         self.js('document.querySelector(".result-document h3").click()')
         self.assertFalse(self.js('document.querySelector("#modalback").hidden'))
@@ -335,7 +465,8 @@ class ExtractionOverlayTests(ExtractionWorkspaceFixture,unittest.TestCase):
         task=self.completed_result();task.error='封面下载失败 <重试>';task.transcript.meta['extraction_assets'].pop('cover')
         self.widget.publish(force=True);self.until(lambda:self.js('tasks[0].error')==task.error)
         self.open_result()
-        self.assertEqual(self.js('document.querySelectorAll(".result-file").length'),1)
+        self.assertEqual(self.js('document.querySelectorAll(".result-file:enabled").length'),1)
+        self.assertTrue(self.js('document.querySelector("[aria-label=暂无封面]").disabled'))
         self.assertIn(task.error,self.js('document.querySelector(".result-warning").textContent'))
         self.assertTrue(self.js('Boolean(document.querySelector(".result-warning button"))'))
         Path(task.transcript.meta['extraction_assets']['video']).unlink()

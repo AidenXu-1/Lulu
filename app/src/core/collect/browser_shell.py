@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import os
 import hashlib
 import socket
 import sys
@@ -24,6 +25,18 @@ from .profiles import (
 _XHS_PAGE_LOAD_TIMEOUT_SECONDS = 2.0
 _XHS_SCRIPT_TIMEOUT_SECONDS = 2.0
 _XHS_CLOSE_TIMEOUT_SECONDS = 0.5
+
+
+_BROWSER_CANDIDATES = [
+    ("Chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+    ("Edge", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+    ("Brave", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+    ("Chromium", "/Applications/Chromium.app/Contents/MacOS/Chromium"),
+]
+
+
+def detected_browsers() -> list[tuple[str, str | None]]:
+    return [(n, p) for n, p in _BROWSER_CANDIDATES if os.path.exists(p)] or [("默认浏览器", None)]
 
 
 class BrowserShellError(RuntimeError):

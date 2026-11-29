@@ -70,7 +70,7 @@ function nativeControl(id,action,index=null,selected=false){
  if(button){button.disabled=true;button.setAttribute('aria-busy','true');if(!button.classList.contains('iconbtn'))button.textContent='处理中…'}
  return (async()=>{
   const saved=await nativeWaitChoices(id,index);
-  if(!saved&&['start','retry','resume','retry_unknown'].includes(action))return;
+  if(!saved&&['start','reextract','retry','resume','retry_unknown'].includes(action))return;
   return await call('batch_control',{batch_id:id,action,indices:index===null?null:[index],selected});
  })().catch(e=>toast(e.message)).finally(()=>{
   nativeDismissals.delete(dismissToken);
@@ -91,21 +91,25 @@ function nativeSyncMessages(batch){
  }
 }
 function nativeResult(id,index,key){call('batch_result',{batch_id:id,index,key}).then(()=>closeModal()).catch(e=>toast(e.message))}
-function nativeAction(i){
+function nativeAction(i,singleEngine=null){
  if(i.state==='duplicate')return ['locate','查看原任务'];
  if(i.state==='running'||i.state==='settling')return ['cancel',i.state==='settling'?'正在结束':'取消'];
  if(i.state==='queued')return ['pause','暂停'];
  if(i.state==='paused')return ['resume','继续'];
  if(i.save_pending)return ['check','保存结果'];
+ if(singleEngine && !nxUnknown(i) && i.selection.outputs.length && (i.document_id || Object.values(i.assets).some(a=>a.state==='ready') || Object.keys(i.previous_media||{}).length)){
+  const modelChanged=i.document_id && i.selection.outputs.includes('text') && i.attempt_selection?.engine && i.attempt_selection.engine!==singleEngine;
+  const action=nxMissing(i).length&&!modelChanged?'start':'reextract';
+  return [action,'重新提取'];
+ }
  if(nxMissing(i).length){const supplement=Object.values(i.assets).some(a=>a.state==='ready'||a.error?.includes('补充提取'));return [i.state==='failed'?'retry':'start',supplement?'补充提取':i.state==='failed'?'重试失败项':'开始提取']}
  if(nxUnknown(i))return ['inspect','核对结果'];
- if(i.assets.text.state==='ready')return ['text','查看文稿'];
- if(Object.values(i.assets).some(a=>a.state==='ready'))return ['inspect','查看结果'];
+ if(Object.values(i.assets).some(a=>a.state==='ready'))return ['info','查看信息'];
  return ['none',i.state==='duplicate'?'重复作品':'选择内容'];
 }
 function nativeAct(id,index){
- const item=nxItem(id,index);if(!item)return;const i=nativeChoiceItem(id,item),[action]=nativeAction(i);
- if(action==='locate')act('batch_locate',{batch_id:id,index});else if(action==='text')nativeResult(id,index,'text');else if(action==='inspect'){nxUnknown(i)||i.save_pending?nativeDetail(id,index):nativeAssets(id,index)}else if(action!=='none')nativeControl(id,action,index);
+ const item=nxItem(id,index);if(!item)return;const i=nativeChoiceItem(id,item),[action]=nativeAction(i,nxBatch(id).workspace.group?null:nxBatch(id).engine);
+ if(action==='locate')act('batch_locate',{batch_id:id,index});else if(action==='info')nativeInfo(id,index);else if(action==='inspect'){nxUnknown(i)||i.save_pending?nativeDetail(id,index):nativeAssets(id,index)}else if(action!=='none')nativeControl(id,action,index);
 }
 function nativeOutput(b,i,key){
  i=nativeChoiceItem(b.batch_id,i);
@@ -115,7 +119,14 @@ function nativeOutput(b,i,key){
  return `<label class="nx-output ${selected?'selected':''} ${a.state==='failed'?'failed':''}"><input type="checkbox" aria-label="${a.state==='failed'?'素材不可用，重新提取':'提取'}${name}：${esc(i.title)}" ${selected?'checked':''} ${locked||i.local_source&&key!=='text'?'disabled':''} onchange="nativeChoice('${id}',${i.index},'${key}',this.checked)">${icon(glyph)}<span>${name}</span><span class="nx-choice-mark" aria-hidden="true">${icon('check')}</span></label>`;
 }
 function nativeSubtitle(b,i){i=nativeChoiceItem(b.batch_id,i);return `<button class="subtitle-pill ${i.selection.prefer_subtitles?'on':''}" aria-label="优先字幕：${esc(i.title)}" aria-pressed="${i.selection.prefer_subtitles}" ${nxLocked(i)||!i.selection.outputs.includes('text')||['ready','unknown'].includes(i.assets.text.state)?'disabled':''} onclick="nativeChoice('${b.batch_id}',${i.index},'subs',${!i.selection.prefer_subtitles})"><span class="subtitle-symbol">CC</span>优先字幕</button>`}
-function nativeModel(b){return `<button class="nx-model" aria-label="本任务模型：${esc(modelLabel(b.engine))}" aria-haspopup="dialog" aria-expanded="false" ${b.model_locked?'disabled':''} onclick="nativeModels('${b.batch_id}')">${icon(b.model_locked?'shield':modelOptions.find(m=>m.id===b.engine)?.cloud?'cloud':'headphones')}<span>${esc(modelLabel(b.engine))}</span>${b.model_locked?'':`<span class="nx-chevron">${icon('chevron')}</span>`}</button>`}
+function canRetranscribe(i){
+ return !!i && !nxLocked(i) && !nxUnknown(i) && (i.document_id||Object.values(i.assets).some(a=>a.state==='ready')||i.state==='failed');
+}
+function nativeModel(b){
+ const redo=!b.workspace.group&&canRetranscribe(b.items[0]);
+ const locked=b.model_locked&&!redo;
+ return `<button class="nx-model" aria-label="${redo?'重新转录，选择模型':'本任务模型'}：${esc(modelLabel(b.engine))}" title="${redo?'选择下次提取使用的模型':'选择本任务的模型'}" aria-haspopup="dialog" aria-expanded="false" ${locked?'disabled':''} onclick="nativeModels('${b.batch_id}')">${icon(locked?'shield':modelOptions.find(m=>m.id===b.engine)?.cloud?'cloud':'headphones')}<span>${esc(modelLabel(b.engine))}</span>${locked?'':`<span class="nx-chevron">${icon('chevron')}</span>`}</button>`;
+}
 function nativeStateLabel(b,i){
  const cloud=!!modelOptions.find(m=>m.id===b.engine)?.cloud;
  if(i.state==='queued')return cloud?'等待发送':'等待识别';
@@ -139,11 +150,12 @@ function nativeUpdateModelTab(pop,b,tab){
  nativeModelMenu={id:b.batch_id,tab};pop.classList.toggle('is-cloud',tab==='cloud');
  pop.querySelectorAll('[role=tab]').forEach(button=>{const selected=button.textContent===(tab==='cloud'?'云端 API':'本地');button.setAttribute('aria-selected',selected);button.tabIndex=selected?0:-1});
  pop.querySelector('.nx-model-note').textContent=tab==='cloud'?'并行识别，无需本地排队；音频上传并计费':'逐条识别，按顺序排队；音频不上传';
+ if(!b.workspace.group&&canRetranscribe(b.items[0]))pop.querySelector('.nx-model-note').textContent='选好模型后，点卡片上的「重新提取」开始。'+(tab==='cloud'?'开始前会确认音频上传及计费。':'');
  const options=pop.querySelector('.nx-model-options');options.setAttribute('aria-label',`${tab==='cloud'?'云端':'本地'}转录模型`);options.innerHTML=nativeModelOptions(b,b.batch_id,tab);
  pop.querySelector('.nx-model-menu-footer>span').textContent=tab==='cloud'?'消耗账户余额，多任务并行处理':'所有本地任务共享识别队列';
 }
 function nativeModels(id,tab=null){
- const b=nxBatch(id);if(!b||b.model_locked)return;
+ const b=nxBatch(id);if(!b||(b.model_locked&&(b.workspace.group||!canRetranscribe(b.items[0]))))return;
  const existing=document.getElementById('nx-model-popover');
  if(existing&&existing.dataset.batch===id){
   if(tab===null){nativeCloseModels(true);return}
@@ -156,7 +168,15 @@ function nativeModels(id,tab=null){
  nativeUpdateModelTab(pop,b,tab);document.body.append(pop);nativePositionPopover(pop,trigger);
  trigger.setAttribute('aria-expanded','true');pop.querySelector('[role=tab][aria-selected=true]')?.focus({preventScroll:true});
 }
-function nativeSetModel(id,engine){call('batch_model',{batch_id:id,engine}).then(()=>nativeCloseModels()).catch(e=>toast(e.message))}
+async function nativeSetModel(id,engine){
+ const b=nxBatch(id),pop=document.getElementById('nx-model-popover');
+ if(!b||!pop||pop.dataset.busy)return;
+ pop.dataset.busy='true';
+ try {
+  if(b.engine!==engine)await call('batch_model',{batch_id:id,engine});
+  nativeCloseModels();
+ }catch(error){delete pop.dataset.busy;toast(error.message)}
+}
 function nativeReadyAssets(i){return ['video','cover'].filter(key=>i.assets[key].state==='ready')}
 function nativeAssetDirectory(path){const clean=String(path).replace(/\/+$/,'');return clean.slice(0,clean.lastIndexOf('/'))||'/'}
 function nativeAssetButton(b,i){
@@ -165,6 +185,46 @@ function nativeAssetButton(b,i){
  const ready=nativeReadyAssets(i),different=ready.length>1&&nativeAssetDirectory(i.assets.video.path)!==nativeAssetDirectory(i.assets.cover.path);
  const label=ready.length?'打开素材所在位置':'视频或封面提取后可打开所在位置';
  return `<button class="iconbtn nx-asset-folder" data-native-assets="${b.batch_id}:${i.index}" aria-label="${label}：${esc(i.title)}" aria-expanded="false" ${different?'aria-haspopup="menu"':''} title="${label}" ${ready.length?'':'disabled'} onclick="nativeAssets('${b.batch_id}',${i.index})">${icon('folder')}</button>`;
+}
+function nativeSourceButton(b,i){
+ const label=i.local_source?'在访达中显示原文件':'打开原作品';
+ return `<button class="iconbtn nx-source-action" title="${label}" aria-label="${label}：${esc(i.title)}" onclick="act('batch_source',{batch_id:'${b.batch_id}',index:${i.index}})">${icon(i.local_source?'folder':'link')}</button>`;
+}
+function nativeSourceTools(b,i){
+ const assets=!i.local_source&&(nativeReadyAssets(i).length||i.selection.outputs.some(k=>k!=='text'&&i.assets[k].state!=='ready'));
+ return nativeSourceButton(b,i)+(assets?nativeAssetButton(b,i):'');
+}
+function nativeInfo(id,index){
+ const b=nxBatch(id),i=nxItem(id,index);if(!b||!i)return;
+ const ready=key=>i.assets[key]?.state==='ready'||!!i.previous_media?.[key];
+ const problem=i.error||(['failed','interrupted','recovery_required'].includes(i.state)?i.message:'');
+ const sheet=openResultSheet({name:i.title,platform:i.local_source?'local':identifyPlatform(i.source),
+  stateLabel:nativeStateLabel(b,i),state:i.state,hasDocument:!!i.document_id||ready('text'),documentId:i.document_id||i.assets.text?.document_id,assets:{video:ready('video'),cover:ready('cover')},
+  stats:i.interaction_stats,canRetranscribe:b.workspace.group&&canRetranscribe(i)&&(ready('text')||i.state==='failed'),error:problem,readOnly:true},action=>`nativeSheetAction('${id}',${index},'${action}')`);
+ if(!i.local_source&&!i.interaction_stats){
+  call('batch_result_stats',{batch_id:id,index}).then(counts=>{
+   if(sheet.isConnected)renderResultStats(sheet,counts);
+  }).catch(error=>{if(sheet.isConnected&&!$('#modalback').hidden)toast(error.message)});
+ }
+}
+async function nativeSheetAction(id,index,action){
+ const sheet=$('#modal-content').firstElementChild;
+ if(action==='retranscribe'){
+  const batch=nxBatch(id),item=nxItem(id,index);
+  if(!batch||!canRetranscribe(item))return;
+  if(!batch.workspace.group)return;
+  const button=sheet.querySelector('.result-redo');button.disabled=true;
+  try{
+   await call('batch_new_text',{batch_id:id,index});
+   if(sheet===$('#modal-content').firstElementChild)closeModal();
+   toast('已新建转录任务，可选择模型后开始');
+  }catch(error){button.disabled=false;toast(error.message)}
+  return;
+ }
+ try{
+  await call('batch_result',{batch_id:id,index,key:action==='view'?'text':action});
+  if(['view','voice'].includes(action)&&sheet===$('#modal-content').firstElementChild)closeModal();
+ }catch(error){toast(error.message)}
 }
 function nativeAssets(id,index){
  const i=nxItem(id,index);if(!i)return;const ready=nativeReadyAssets(i);if(!ready.length)return;
@@ -213,7 +273,7 @@ function nativeDetail(id,index){
 }
 function nativeRow(b,i){
  const [action,label]=nativeAction(i),bid=b.batch_id,message=i.error||i.message,showMessage=['running','failed','interrupted','recovery_required'].includes(i.state),pending=nativeIsPending(bid,action,i.index);
- return `<div class="nx-row" data-native-row="${i.index}"><label class="nx-row-select"><input type="checkbox" aria-label="选择：${esc(i.title)}" ${nxSelected(b,i)?'checked':''} onchange="nativeSelect('${bid}',${i.index},this.checked)"></label><div class="nx-item-title"><div class="nx-item-name"><span class="nx-item-number">${String(i.index+1).padStart(2,'0')}</span><strong title="${esc(i.title)}">${esc(i.title)}</strong></div><small><span class="nx-state ${i.state}">${esc(nativeStateLabel(b,i))}</span>${showMessage?`<span class="nx-row-message" title="${esc(message)}">${esc(message)}</span>`:''}</small></div><div class="nx-outputs" role="group" aria-label="${esc(i.title)}的提取内容">${['text','video','cover'].map(k=>nativeOutput(b,i,k)).join('')}${nativeSubtitle(b,i)}</div><div class="nx-actions"><button class="btn secondary nx-action" ${nativeCommandAttrs(bid,action,i.index)} ${action==='none'||i.state==='settling'?'disabled':''} onclick="nativeAct('${bid}',${i.index})">${pending?'处理中…':label}</button>${nativeAssetButton(b,i)}</div></div>`;
+ return `<div class="nx-row" data-native-row="${i.index}"><label class="nx-row-select"><input type="checkbox" aria-label="选择：${esc(i.title)}" ${nxSelected(b,i)?'checked':''} onchange="nativeSelect('${bid}',${i.index},this.checked)"></label><div class="nx-item-title"><div class="nx-item-name"><span class="nx-item-number">${String(i.index+1).padStart(2,'0')}</span><strong title="${esc(i.title)}">${esc(i.title)}</strong></div><small><span class="nx-state ${i.state}">${esc(nativeStateLabel(b,i))}</span>${showMessage?`<span class="nx-row-message" title="${esc(message)}">${esc(message)}</span>`:''}</small></div><div class="nx-outputs" role="group" aria-label="${esc(i.title)}的提取内容">${['text','video','cover'].map(k=>nativeOutput(b,i,k)).join('')}${nativeSubtitle(b,i)}</div><div class="nx-actions"><button class="btn secondary nx-action" ${nativeCommandAttrs(bid,action,i.index)} ${action==='none'||i.state==='settling'?'disabled':''} onclick="nativeAct('${bid}',${i.index})">${pending?'处理中…':label}</button>${nativeSourceTools(b,i)}</div></div>`;
 }
 function nativeBatchCard(b){
  const bid=b.batch_id,open=!nativeExpanded.has(bid),counts=b.counts,ready=counts.succeeded||0,total=b.visible_total;
@@ -228,10 +288,9 @@ function nativeBatchCard(b){
 }
 function nativeSingleCard(b){
  const i=b.items[0];if(!i)return '<article class="job task-card nx-single"><p>正在读取任务…</p></article>';
- const [action,label]=nativeAction(i),bid=b.batch_id,pending=nativeIsPending(bid,action,i.index);
- const problem=['failed','interrupted','recovery_required'].includes(i.state)?i.error||i.message:'';
+ const [action,label]=nativeAction(i,b.engine),bid=b.batch_id,pending=nativeIsPending(bid,action,i.index);
  const live=['queued','running','settling'].includes(i.state);
- return `<article class="job task-card nx-single state-${i.state}" data-native-batch="${bid}" aria-label="${esc(i.title)}"><header class="nx-single-head"><div class="nx-single-source">${platformIcon({platform:i.local_source?'local':identifyPlatform(i.source),kind:i.local_source?'file':'link'})}<div><span>${i.local_source?'本地文件':platformName(identifyPlatform(i.source))}</span><small>单个任务</small></div></div><div class="nx-card-tools"><span class="nx-status-pill ${i.state}">${esc(nativeStateLabel(b,i))}</span>${nativeAssetButton(b,i)}<button class="iconbtn nx-remove" ${nativeCommandAttrs(bid,'dismiss',i.index)} aria-label="移除任务 ${esc(i.title)}" onclick="nativeControl('${bid}','dismiss',${i.index})">${icon('x')}</button></div></header><h3 class="nx-single-title" title="${esc(i.title)}">${esc(i.title)}</h3><section class="nx-single-setting"><div class="nx-settings-panel" aria-hidden="${live}" ${live?'inert':''}><div class="nx-section-heading"><span>提取内容</span>${!i.local_source?nativeSubtitle(b,i):''}</div><div class="nx-single-outputs">${['text','video','cover'].map(k=>nativeOutput(b,i,k)).join('')}</div></div>${nativeProgressPanel(live)}</section>${problem?`<p class="nx-task-message" role="status">${esc(problem)}</p>`:''}<footer class="jobbody nx-single-footer"><div class="nx-single-model"><span class="nx-engine-label">转录模型</span><div class="nx-engine">${nativeModel(b)}</div></div><button class="btn primary" ${nativeCommandAttrs(bid,action,i.index)} ${action==='none'||i.state==='settling'?'disabled':''} onclick="nativeAct('${bid}',${i.index})">${pending?'处理中…':label}${pending?'':icon('arrow')}</button></footer></article>`;
+ return `<article class="job task-card nx-single state-${i.state}" data-native-batch="${bid}" aria-label="${esc(i.title)}"><header class="nx-single-head"><div class="nx-single-source">${platformIcon({platform:i.local_source?'local':identifyPlatform(i.source),kind:i.local_source?'file':'link'})}<div><span>${i.local_source?'本地文件':platformName(identifyPlatform(i.source))}</span><small>单个任务</small></div></div><div class="nx-card-tools"><span class="nx-status-pill ${i.state}">${esc(nativeStateLabel(b,i))}</span>${nativeSourceTools(b,i)}<button class="iconbtn nx-remove" ${nativeCommandAttrs(bid,'dismiss',i.index)} aria-label="移除任务 ${esc(i.title)}" onclick="nativeControl('${bid}','dismiss',${i.index})">${icon('x')}</button></div></header><h3 class="nx-single-title" title="${esc(i.title)}">${esc(i.title)}</h3><section class="nx-single-setting"><div class="nx-settings-panel" aria-hidden="${live}" ${live?'inert':''}><div class="nx-section-heading"><span>提取内容</span>${!i.local_source?nativeSubtitle(b,i):''}</div><div class="nx-single-outputs">${['text','video','cover'].map(k=>nativeOutput(b,i,k)).join('')}</div></div>${nativeProgressPanel(live)}</section><footer class="jobbody nx-single-footer"><div class="nx-single-model"><span class="nx-engine-label">转录模型</span><div class="nx-engine">${nativeModel(b)}</div></div><div class="nx-single-actions"><button class="btn secondary nx-info" data-native-info="${i.index}" ${i.state==='staging'?'disabled':''} onclick="nativeInfo('${bid}',${i.index})">查看信息</button><button class="btn primary" ${nativeCommandAttrs(bid,action,i.index)} ${action==='none'||i.state==='settling'?'disabled':''} onclick="nativeAct('${bid}',${i.index})">${pending?'处理中…':label}</button></div></footer></article>`;
 }
 
 function nativeProgressPanel(live){

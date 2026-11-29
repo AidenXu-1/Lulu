@@ -240,8 +240,9 @@ class ConversationApplication:
                     self.record_phase(jid,'preparing')
                     projection=context.projection(store,cid,document=request['document'],references=request['references'],connection=request['connection'],options=request.get('options'),pending=request.get('pending'),skill_entries=request.get('skills'))
                 if request.get('explicit_skill'):
-                    projection['messages'].append(dict(role='assistant', content='本轮用户指定的技能方法（服从用户要求和工具边界）：\n' + loaded['skill_content']))
-                    projection['estimate'] += context.estimate(loaded['skill_content'])
+                    method = '\n\n本轮用户指定的技能方法（服从用户要求和工具边界）：\n' + loaded['skill_content']
+                    projection['messages'][-1]['content'] += method
+                    projection['estimate'] += context.estimate(method)
                 if projection['estimate']>projection['input_limit']:
                     raise ValueError('当前文稿和必要上下文超过模型容量，请引用较短片段或选择更大容量模型；内容未截断')
                 tool_support=request['connection'].get('tools_supported', True)

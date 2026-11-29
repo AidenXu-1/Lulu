@@ -158,9 +158,9 @@ class ExtractionProgressUITests(ExtractionBatchUITests):
 
     def test_progress_refresh_retains_nodes_and_unknown_removes_old_percentage(self):
         self.stage(1,group=False);self.widget.timer.stop();self.settle();self.present()
-        self.js("window.progressNodes=[document.querySelector('.nx-single'),document.querySelector('.nx-live-panel'),document.querySelector('.nx-single-footer > button')]")
+        self.js("window.progressNodes=[document.querySelector('.nx-single'),document.querySelector('.nx-live-panel'),document.querySelector('.nx-single-actions .primary')]")
         for fraction in (.6,.7,None):self.present(fraction=fraction)
-        self.assertTrue(self.js("window.progressNodes.every((n,j)=>n===[document.querySelector('.nx-single'),document.querySelector('.nx-live-panel'),document.querySelector('.nx-single-footer > button')][j])"))
+        self.assertTrue(self.js("window.progressNodes.every((n,j)=>n&&n===[document.querySelector('.nx-single'),document.querySelector('.nx-live-panel'),document.querySelector('.nx-single-actions .primary')][j])"))
         self.assertFalse(self.js("document.querySelector('.nx-live-panel [role=progressbar]').hasAttribute('aria-valuenow')"))
         self.assertFalse(self.js("document.querySelector('.nx-live-value').textContent.includes('%')"))
 
@@ -173,7 +173,7 @@ class ExtractionProgressUITests(ExtractionBatchUITests):
         self.assertEqual(self.js("document.querySelector('.nx-settings-panel').getAttribute('aria-hidden')"),'false')
         self.assertTrue(self.js("document.querySelector('.nx-live-panel').inert"))
         self.assertFalse(self.js("document.querySelector('.nx-live-stage').getAnimations().some(a=>a.playState==='running')"))
-        self.assertEqual(self.js("document.querySelector('.nx-single-footer > button').textContent.trim()"),'开始提取')
+        self.assertEqual(self.js("document.querySelector('.nx-single-actions .primary').textContent.trim()"),'开始提取')
 
     def test_reduced_motion_avoids_flip_and_subtitle_route_has_truthful_label(self):
         self.stage(1,group=False);self.widget.timer.stop();self.settle()

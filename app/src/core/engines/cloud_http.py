@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 from uuid import uuid4
 
+_ACCOUNT_CODES = frozenset({'insufficient_quota', 'insufficient_balance', 'insufficientbalance',
+                            'credit_balance', 'spend_limit', 'usage_limit', 'arrear', 'arrearage'})
 
 class CloudFailure(RuntimeError):
     MESSAGES = {
@@ -54,18 +56,17 @@ def retry_after(value):
 
 def failure(status, data=None, headers=None):
     headers = headers or {}
-    error = (data or {}).get('error', data or {}) if type(data) is dict else {}
+    data = data if isinstance(data, dict) else {}
+    error = data.get('error', data)
     if type(error) is not dict:
         error = {}
     code = error.get('code') or headers.get('X-Api-Status-Code', '')
-    message = str(error.get('message') or headers.get('X-Api-Message', ''))[:10000].lower()
-    combined = (str(code)+' '+message).lower()
-    rid = headers.get('X-Request-Id') or headers.get('x-request-id') or headers.get('X-Tt-Logid') or (data or {}).get('request_id', '')
-    if status in {401,403} or any(s in combined for s in ('insufficient_quota','credit_balance','spend_limit','usage_limit','balance','arrear')):
+    rid = headers.get('X-Request-Id') or headers.get('x-request-id') or headers.get('X-Tt-Logid') or data.get('request_id', '')
+    if status in {401, 402, 403} or (status in {200, 400, 429} and str(code).casefold() in _ACCOUNT_CODES):
         kind = 'account'
     elif status == 429:
         kind = 'rate_limited'
-    elif 400 <= status < 500 or str(code).startswith('450'):
+    elif status in {400, 404, 405, 411, 413, 414, 415, 422} or (status == 200 and str(code).startswith('450')):
         kind = 'rejected'
     else:
         kind = 'unknown'
@@ -133,18 +134,23 @@ def post_audio(url, headers, body, *, timeout=300):
         with requests.post(url, headers=headers, data=body, timeout=(15, timeout),
                            stream=True, allow_redirects=False) as response:
             payload = bytearray()
-            for chunk in response.iter_content(65536):
-                payload.extend(chunk)
-                if len(payload) > 16*1024*1024:
-                    raise CloudFailure('unknown', status=response.status_code)
+            try:
+                for chunk in response.iter_content(65536):
+                    payload.extend(chunk)
+                    if len(payload) > 16*1024*1024:
+                        payload.clear()
+                        break
+            except requests.RequestException:
+                # The status and retry headers arrived even if the response body did not.
+                raise failure(response.status_code, headers=response.headers) from None
             try:
                 data = json.loads(payload)
             except (ValueError, UnicodeError):
-                raise CloudFailure('unknown', status=response.status_code) from None
-            if type(data) is not dict:
-                raise CloudFailure('unknown', status=response.status_code)
+                data = None
             if response.status_code != 200:
                 raise failure(response.status_code, data, response.headers)
+            if type(data) is not dict:
+                raise failure(response.status_code, headers=response.headers)
             return data, requests.structures.CaseInsensitiveDict(response.headers)
     except CloudFailure:
         raise

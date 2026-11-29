@@ -249,13 +249,10 @@ function setStatus(text,kind){
   $('#collectStatus').innerHTML=(kind==='working'?spinner():'<span class="status-dot"></span>')+'<span>'+esc(text)+'</span>';WorkspaceUI.syncOperation();
 }
 function syncLoginSettings(){
-  $('#loginStatus').dataset.connected=String(loggedIn);
-  $('#loginStatus span').textContent=loginSaving?'正在更新登录':loginActive?'等待扫码登录':loginBusy?'登录处理中':loginLabel;
-  $('#loginButton').hidden=loggedIn&&!loginActive&&!loginSaving;
-  $('#loginButton').textContent=loginSaving?'正在更新…':loginActive?'取消登录':'登录';
-  $('#loginButton').disabled=loginSaving||loginPending||busy.collect||(!loginActive&&(loginBusy||!!loginBlockReason));
-  $('#loginButton').title=loginSaving?'正在保存或清除登录信息，开始处理后无法取消。':loginActive?'取消本次登录':loginBlockReason;
-  $('#loginNotice').textContent=loginBlockReason||'部分采集受限或全量采集时，可在专用浏览器中自行登录。已取得的作品会保留。';
+  renderCollectionLogin($('#loginStatus'), $('#loginButton'), {
+    loginLabel, loginActive, loginBusy, loginSaving, loginBlockReason, pending:loginPending, reading:busy.collect,
+  });
+  $('#loginNotice').textContent=loginBlockReason||'在 Lulu 专用浏览器中完成抖音登录。';
   $('#clearLogin').hidden=loginLabel==='未登录'||!canClearLogin||loginBusy;
   $('#clearLogin').disabled=busy.collect||!!loginBlockReason;
   $('#browserChoice').disabled=busy.collect||loginBusy||loginPending;

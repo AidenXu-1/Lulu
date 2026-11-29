@@ -14,6 +14,68 @@ from src.ui import recorder
 
 
 class MixedRecordingAlignmentTests(unittest.TestCase):
+    def test_stopped_broken_mic_preserves_raw_file_and_saves_valid_system_audio(self):
+        from PySide6.QtCore import QObject
+        from src.ui.dual_recording import DualRecording, OpenInput
+
+        with tempfile.TemporaryDirectory() as tmp:
+            main = QObject()
+            main._run_recording_call = lambda label, call: call()
+            main._toast = MagicMock()
+            main._queue_saved_recording = MagicMock()
+            deck = DualRecording(main)
+            deck.work = Path(tmp) / '素材'
+            deck.work.mkdir()
+            deck.output = Path(tmp) / '录音.m4a'
+            deck.accumulated = 1.
+            broken = deck.work / '麦克风.m4a'
+            broken.write_bytes(b'partial-mic')
+            mic = MagicMock()
+            mic.currentTime.return_value = 0
+            system = MagicMock()
+            system.finish_workbench_part.return_value = 1.
+            good = deck.work / '系统.wav'
+            with wave.open(str(good), 'wb') as wav:
+                wav.setparams((1, 2, 16000, 0, 'NONE', ''))
+                wav.writeframes(array.array('h', [4000, -4000] * 8000).tobytes())
+            deck.opened = {1: OpenInput(mic, broken, 1., 0., delegate=SimpleNamespace(failure='写入失败'), end=2.),
+                           2: OpenInput(system, good, 1., 0., end=2.)}
+            with patch('src.ui.macos_metered_mic._saved_duration', return_value=0):
+                deck.finish()
+            self.assertEqual(deck.phase, 'done')
+            self.assertGreater(max(deck.peaks[1]), 0)
+            self.assertEqual(max(deck.peaks[0]), 0)
+            main._queue_saved_recording.assert_called_once_with(deck.last_output, '录音')
+            mic.stop.assert_called_once()
+            self.assertEqual(broken.read_bytes(), b'partial-mic')
+            self.assertTrue(deck.last_output.is_file())
+
+    def test_retrying_a_stop_error_does_not_publish_an_empty_recording(self):
+        from PySide6.QtCore import QObject
+        from src.ui.dual_recording import DualRecording, OpenInput
+        with tempfile.TemporaryDirectory() as tmp:
+            main = QObject()
+            main._run_recording_call = lambda label, call: call()
+            main._toast = MagicMock()
+            main._queue_saved_recording = MagicMock()
+            deck = DualRecording(main)
+            deck.work = Path(tmp)
+            deck.output = Path(tmp) / '录音.m4a'
+            damaged = deck.work / '麦克风.m4a'
+            damaged.write_bytes(b'partial-mic')
+            mic = MagicMock()
+            mic.stop.side_effect = [OSError('device busy'), None]
+            deck.opened[1] = OpenInput(mic, damaged, 1., 0., delegate=SimpleNamespace(failure='写入失败'), end=2.)
+            deck.finish()
+            self.assertEqual(deck.phase, 'retry')
+            self.assertIn(1, deck.opened)
+            deck.finish()
+            self.assertEqual(deck.phase, 'paused')
+            self.assertFalse(deck.opened)
+            self.assertFalse(deck.output.exists())
+            self.assertEqual(damaged.read_bytes(), b'partial-mic')
+            main._queue_saved_recording.assert_not_called()
+
     def test_both_recording_surfaces_forward_the_actual_capture_origins(self):
         from src.ui.main_window import MainWindow
         from src.ui.voice_page import VoicePage

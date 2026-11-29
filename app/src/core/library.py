@@ -562,6 +562,37 @@ def save(transcript: Transcript, title: str, folder_id: str | None = None, *, en
 
 
 @_serialized
+def replace_transcription(entry_id: str, transcript: Transcript, attempt: str) -> bool:
+    """Write a completed take into its own document, preserving edits in version history."""
+    from .obsidian import note_body
+    from .transcription_contracts import segment_record, validate_asr
+    validate_asr((transcript.meta or {}).get("asr", {}))
+    entry = _load_raw(entry_id)
+    if entry is None:
+        return False
+    if entry.get("kind") != "transcript":
+        raise ValueError("原文稿类型已变化，请重新查看")
+    if entry.get("last_extraction_attempt") == attempt:
+        return True
+    entry, _ = _sync_markdown_data(entry)
+    body = note_body(transcript, entry["title"])
+    old_meta = entry.get("meta") or {}
+    meta = {**old_meta, **transcript.cover.merge_meta(transcript.meta)}
+    for key in ("segments_stale", "asr"):
+        if key not in (transcript.meta or {}):
+            meta.pop(key, None)
+    for key in ("extraction_assets", "extraction_asset_identities", "extraction_asset_sha256", "stats"):
+        previous = old_meta.get(key)
+        incoming = (transcript.meta or {}).get(key)
+        if isinstance(previous, dict):
+            meta[key] = {**previous, **(incoming if isinstance(incoming, dict) else {})}
+    entry.update(engine=transcript.engine, language=transcript.language, meta=meta,
+                 segments=[segment_record(s) for s in transcript.segments], last_extraction_attempt=attempt)
+    _write_text_entry(entry, body, preserve_timestamps=True)
+    return True
+
+
+@_serialized
 def finish_transcript_document(entry_id: str, transcript: Transcript, title: str) -> None:
     """Finish the existing save without overwriting edits or rerunning inference."""
     from .obsidian import note_body

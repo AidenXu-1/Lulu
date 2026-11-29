@@ -57,6 +57,7 @@ from .control_foundation import (
     adopt_text_field,
     build_consumer_page_header,
 )
+from ..core.collect.browser_shell import detected_browsers as _detect_browsers
 from ..core.collect import export
 from ..core.collect.contracts import CollectResult
 from ..core.collect.cover_workflow import CoverItemOutcome, CoverWorkflowResult
@@ -182,12 +183,7 @@ _UNKNOWN_TOOLTIPS = {
     "share": "未获取分享数",
 }
 
-_BROWSER_CANDIDATES = [
-    ("Chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-    ("Edge", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
-    ("Brave", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
-    ("Chromium", "/Applications/Chromium.app/Contents/MacOS/Chromium"),
-]
+
 
 # 专用浏览器线程超过页面关闭等待窗时，保留 Python 引用直到真正退出，
 # 避免 Qt 因 QThread 仍在运行却被回收而崩溃。不借此把 profile 标成可重用。
@@ -250,9 +246,7 @@ def _guard_running_bitable_worker(worker: QThread) -> None:
     worker.finished.connect(lambda w=worker: _PENDING_BITABLE_WORKERS.discard(w))
 
 
-def _detect_browsers() -> list[tuple[str, str | None]]:
-    found = [(n, p) for n, p in _BROWSER_CANDIDATES if os.path.exists(p)]
-    return found or [("默认浏览器", None)]
+
 
 
 def _combo_qss() -> str:
@@ -5086,33 +5080,6 @@ class CollectionPage(QWidget):
             return
         subprocess.run(["open", "-R", str(path)], check=False)
 
-    def _transcript_text_map(self) -> dict:
-        """{稳定键: 转录文稿}，同时保留旧抖音 ID 映射。"""
-        m: dict = {}
-        try:
-            from ..core import library
-            for e in library.list_entries():
-                if e.get("kind") != "transcript":
-                    continue
-                source = e.get("source") or ""
-                transcript = library.load(e["id"])
-                if transcript is not None and transcript.has_timestamps:
-                    txt = export.format_transcript_for_export(transcript)
-                else:
-                    txt = library.load_text(e["id"]) or ""
-                if not txt:
-                    continue
-                mt = re.search(r"/video/(\d+)", source)
-                if mt:
-                    m.setdefault(mt.group(1), txt)
-                    m.setdefault(f"douyin:{mt.group(1)}", txt)
-                identity = self._service.inspect(source).identity
-                if identity.platform != "unknown" and identity.extracted_id:
-                    m.setdefault(f"{identity.platform}:{identity.extracted_id}", txt)
-        except Exception:  # noqa: BLE001
-            pass
-        return m
-
     def _on_export(self) -> None:
         if not self._view:
             self.status.setText("没有可导出的数据，请先采集。")
@@ -5123,22 +5090,16 @@ class CollectionPage(QWidget):
             "Excel 工作簿 (*.xlsx);;CSV 文件 (*.csv)")
         if not path:
             return
-        # 按所选格式规整扩展名（去掉用户/系统可能带错的后缀，补正确的）
+        from ..core.collect.table_file import TableDestination
         want_csv = "csv" in (selected or "").lower()
-        for ext in (".csv", ".xlsx"):
-            if path.lower().endswith(ext):
-                path = path[:-len(ext)]
-        path += ".csv" if want_csv else ".xlsx"
-        transcripts = self._transcript_text_map()
         try:
-            if want_csv:
-                export.write_csv(items, path, transcripts)
-            else:
-                export.write_xlsx(items, path, transcripts)
+            destination = TableDestination.selected(path, ".csv" if want_csv else ".xlsx")
+            writer = export.write_csv if want_csv else export.write_xlsx
+            destination.write(lambda temporary: writer(items, temporary, export.saved_transcripts_for(items)))
         except Exception as exc:  # noqa: BLE001
             dialogs.alert(self, "导出失败", str(exc))
             return
-        self.status.setText(f"已导出 {len(items)} 条到：{path}")
+        self.status.setText(f"已导出 {len(items)} 条到：{destination.path}")
 
     def _on_export_bitable(self) -> None:
         preparation = getattr(self, '_feishu_prepare_worker', None)
@@ -5164,7 +5125,7 @@ class CollectionPage(QWidget):
         record = snapshot.selected_record if snapshot else None
         source_title = f'{record.name} · {name}' if record else name
         def prepare():
-            transcripts = self._transcript_text_map()
+            transcripts = export.saved_transcripts_for(items)
             return tuple(record_from_collected_item(item, transcripts,
                 source_entry='collection_selection', captured_at_ms=captured) for item in items)
         results = []

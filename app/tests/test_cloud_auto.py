@@ -91,13 +91,14 @@ class CloudAutoTests(unittest.TestCase):
                     payload={'result':{'text':'火山完整正文','utterances':[dict(text='火山完整正文',start_time=0,end_time=100)]}}
                 elif status==429:
                     payload={'error':{'code':state.get('error_code','rate_limit_exceeded'),'message':'fixture refusal'}}
-                elif status>=400:payload={'error':{'code':'fixture-error'}}
+                elif status>=400:payload={'error':{'code':state.get('error_code','fixture-error'),
+                                                   'message':state.get('error_message','')}}
                 else:payload={'text':'完整服务器正文'+str(number)+'结束标记','segments':[{'text':'完整服务器正文'+str(number)+'结束标记','start':0.,'end':.1}]}
                 raw=json.dumps(payload,ensure_ascii=False).encode()
                 self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(raw)))
                 if state.get('fire'):
                     self.send_header('x-api-status-code',state.get('fire_code','20000000'))
-                self.send_header('Retry-After','.01');self.end_headers();self.wfile.write(raw)
+                self.send_header('Retry-After',str(state.get('retry_after','.01')));self.end_headers();self.wfile.write(raw)
                 with state['lock']:state['active']-=1
         server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
         server.daemon_threads=True
@@ -184,6 +185,62 @@ class CloudAutoTests(unittest.TestCase):
         self.assertEqual(state['calls'],1);self.assertEqual(result['unconfirmed_count'],0)
         self.assertEqual(result['state'],'interrupted');self.assertEqual(result['items'][0]['cloud_attempt']['state'],'rejected')
         self.assertEqual(result['counts']['pending'],3)
+
+    def test_extraction_keeps_explicit_refusal_on_reopen_and_allows_normal_retry(self):
+        state, config = self.fixture(status=400)
+        self.environment(config)
+        runtime = self.runtime()
+        service = runtime.expansion_batches()
+        plan = service.stage_extraction('bad-format', [dict(source=str(self.audio()), prefer_subtitles=False)],
+                                        engine='custom_openai')
+        bid = plan['batch_id']
+        consent = dict(network_consent=True, cloud_upload_consent=True)
+        service.control_extraction('first', bid, plan['plan_hash'], 'start', **consent)
+        self.settled(service)
+        reopened = BatchService(runtime)
+        item = reopened.show(bid)['items'][0]
+        receipt = item['cloud_attempt']
+        self.assertEqual((item['state'], item['assets']['text']['state']), ('failed', 'failed'))
+        self.assertEqual((receipt['state'], receipt['http_status']), ('rejected', 400))
+        self.assertEqual(state['calls'], 1)
+        state['status'] = 200
+        reopened.control_extraction('second', bid, plan['plan_hash'], 'retry', **consent)
+        self.settled(reopened)
+        self.assertEqual(reopened.show(bid)['items'][0]['state'], 'succeeded')
+        self.assertEqual(state['calls'], 2)
+
+    def test_ambiguous_service_responses_do_not_count_as_refusals(self):
+        for status in (408, 409, 499, 500, 504):
+            with self.subTest(status=status):
+                self.assertEqual(failure(status).kind, 'unknown')
+
+    def test_html_or_empty_refusals_keep_status_and_retry_after(self):
+        from requests.exceptions import ChunkedEncodingError
+        from unittest.mock import MagicMock
+        from src.core.engines.cloud_http import post_audio
+        for status, expected in ((401, 'account'), (413, 'rejected'), (429, 'rate_limited'),
+                                 (502, 'unknown'), (200, 'unknown')):
+            for raw in (b'', b'<html>gateway</html>', b'[]', None):
+                with self.subTest(status=status, raw=raw):
+                    response = MagicMock(status_code=status, headers={'Retry-After': '17'})
+                    response.__enter__.return_value = response
+                    response.iter_content.return_value = [raw]
+                    if raw is None:
+                        response.iter_content.side_effect = ChunkedEncodingError()
+                    body = MagicMock()
+                    with patch('requests.post', return_value=response), self.assertRaises(CloudFailure) as error:
+                        post_audio('https://fixture.invalid', {}, body)
+                    self.assertEqual((error.exception.kind, error.exception.status), (expected, status))
+                    if status == 429:
+                        self.assertEqual(error.exception.retry_after, 17)
+                    body.close.assert_called_once()
+        for code, expected in (('45000001', 'rejected'), ('20000000', 'unknown')):
+            response = MagicMock(status_code=200, headers={'X-Api-Status-Code':code})
+            response.__enter__.return_value = response
+            response.iter_content.return_value = []
+            with patch('requests.post', return_value=response), self.assertRaises(CloudFailure) as error:
+                post_audio('https://fixture.invalid', {}, MagicMock())
+            self.assertEqual(error.exception.kind, expected)
 
     def test_unknown_retry_scope_does_not_upload_other_cancelled_members(self):
         state,config=self.fixture(status=500);self.environment(config)

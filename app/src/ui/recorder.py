@@ -52,7 +52,9 @@ class MicRecorder(QObject):
         self._recorder.setOutputLocation(QUrl.fromLocalFile(path))
         self._recorder.record()
 
-    def stop(self) -> None:
+    def stop(self, *, notify: bool = True) -> None:
+        if not notify:
+            self._emitted = True
         if self._stop_requested_monotonic is None:
             self._stop_requested_monotonic = time.monotonic()
         self._recorder.stop()

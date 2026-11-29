@@ -33,18 +33,35 @@ def _has_impossible_repetition(result: dict) -> bool:
             parts.append(text)
             length += len(text)
             ends.append(length)
+    if any("�" * 8 in part for part in parts):
+        return True
     if length < 64:
         return False
-    for match in re.finditer(r"(.{1,32})\1{15,}", "".join(parts)):
+    for match in re.finditer(r"(.{1,32}?)\1{15,}", "".join(parts)):
         if match.end() - match.start() < 64:
             continue
         first = bisect_right(ends, match.start())
         last = bisect_right(ends, match.end() - 1)
         start, end = segments[first].get("start"), segments[last].get("end")
-        if (isinstance(start, (int, float)) and isinstance(end, (int, float))
-                and math.isfinite(start) and math.isfinite(end)
-                and (match.end() - match.start()) / max(.02, end - start) > 80):
+        if not (isinstance(start, (int, float)) and isinstance(end, (int, float))
+                and math.isfinite(start) and math.isfinite(end)):
+            continue
+        span = max(.02, end - start)
+        size = match.end() - match.start()
+        if size / span > 80:
             return True
+        # Exhausted decodes can assign a loop the entire 30s window. Check both
+        # the run density and its dominance; preserve ordinary stutters/chants.
+        count = size // len(match[1])
+        covered = ends[last] - (ends[first - 1] if first else 0)
+        if count >= 32 and size >= .65 * covered and span <= 31:
+            window = segments[first:last + 1]
+            # The bundled Turbo decoder has a 224-token generation budget.
+            # A very compressible but legitimately chanted line need not hit it.
+            exhausted = sum(len(s.get("tokens") or ()) for s in window) >= 220
+            compressed = any((s.get("compression_ratio") or 0) >= 4 for s in window)
+            if count / span >= 6 or (exhausted and compressed and count / span >= 1.8):
+                return True
     return False
 
 
@@ -158,7 +175,8 @@ class LocalWhisperMLXEngine(TranscriptionEngine):
                 raise InterruptedError("转录已取消")
             if _abnormal_output(res, audio_duration):
                 raise IncompleteTranscription(
-                    f"Whisper 识别结果异常，重试后仍未完成；原始结果已保存在：{evidence}",
+                    f"Whisper 重试后仍未得到可靠文稿。请在任务卡选择其他转录模型，"
+                    f"例如 SenseVoice Q8。原音频保留，识别记录位于 {evidence}",
                     first.get("text") or "",
                 )
         text = (res.get("text") or "").strip()

@@ -1,6 +1,6 @@
 ---
 name: lulu-agent
-description: Operate Lulu through its verified packaged Agent CLI for manuscript search, edits, conversations, local audio/video transcription (SenseVoice Q8, Whisper MLX, Whisper 4bit, MOSS Q5), speech, and downloading video, audio, covers or public work data from links (作品链接下载/封面/音频/作品数据); discover installed capabilities before acting.
+description: Operate Lulu through its verified packaged Agent CLI for manuscript search, edits, conversations, local audio/video transcription (SenseVoice Q8, Whisper MLX, Whisper 4bit, MOSS Q5), speech, and downloading video, audio, covers or public work data from links (作品链接下载/封面/音频/作品数据、抖音单条作品评论采集/点赞排名/楼中楼回复); discover installed capabilities before acting.
 ---
 
 # Lulu Agent
@@ -26,6 +26,7 @@ Run `~/.local/bin/lulu capabilities --output json` after verification and before
 - For direct-safe, confirmation, human handoff, GUI-only, job, partial, cancellation, or recovery flows, read [workflows.md](references/workflows.md).
 - For 下载链接视频、提取音频、保存封面、采集作品数据 requests, read [links.md](references/links.md). Use independent extraction; no transcription model is required. Check EXTRACT-01/02/03/04 availability, which is separate from TR-05.
 - For public URL transcription or subtitles, read the URL transcription section in [workflows.md](references/workflows.md) before calling `prepare`.
+- 采集一条抖音作品的评论、读点赞前 N 或指定名次、展开或导出回复，按[单条作品评论采集](references/expansion.md)操作。
 - For cloud batch transcription (百炼、硅基流动、自定义、火山豆包语音), newer link/batch transcription, Douyin homepage, RSS, export/Obsidian, folders/trash, reference-voice management, models/settings/updates or live-recording commands, read [expansion.md](references/expansion.md). Discover each installed command first; older Apps do not acquire these functions from this Skill update.
 - When a CLI result is not successful, read [errors.md](references/errors.md) before deciding whether to stop, wait, or continue.
 

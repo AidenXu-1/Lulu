@@ -153,7 +153,7 @@ class CloudBatchEngine:
                 # Persist intent before the child can start a billable call.
                 attempt_id = uuid4().hex
                 observer('sending', {'attempt_id':attempt_id, 'provider':self.name, 'model':self.model,
-                                     'audio_seconds':seconds,'sent_at':time.time()})
+                                     'endpoint_id':self.gate.endpoint_id, 'audio_seconds':seconds,'sent_at':time.time()})
                 sent = True
                 self.gate.commit_audio(audio_record,attempt_id)
                 parent.send('send')
@@ -193,6 +193,7 @@ class CloudBatchEngine:
                     # Close the shared send gate before releasing this slot, so
                     # another batch cannot send in the handoff to its caller.
                     self.gate.refuse_account()
+                if exc.kind in {'account', 'rejected'}:
                     observer('rejected', exc.public())
                 raise
             except (EOFError, BrokenPipeError, OSError):

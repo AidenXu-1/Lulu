@@ -3,6 +3,7 @@ from dataclasses import asdict
 from copy import deepcopy
 import hashlib
 import json
+import os
 from pathlib import Path
 import threading
 import time
@@ -17,7 +18,7 @@ from .store import encode, identity, workspace_root
 from ..engines.cloud_requests import cloud_ids
 from ..engines.cloud_http import CloudFailure
 from ..engines.cloud_limits import RESOURCES, policy_for
-from .extraction_batches import ExtractionBatchMixin
+from .extraction_batches import ExtractionBatchMixin, RECORD_ERRORS
 
 _FIXED_ITEM_FIELDS = frozenset({'index','source','title','stable_key','local_source','duplicate_of'})
 
@@ -86,7 +87,16 @@ class BatchService(ExtractionBatchMixin):
                 any(actual.get(k) != planned.get(k) for k in ('index', 'source', 'title', 'stable_key', 'local_source', 'duplicate_of'))
                 for actual, planned in zip(batch['items'], frozen['items']))):
             raise ValueError('批次成员已变化，请重新准备')
+        # Large, settled batches normally have no item journals. Enumerate
+        # once instead of making filesystem calls for every absent journal.
+        journals = None
+        if len(batch['items']) > 50:
+            with os.scandir(self.root) as entries:
+                journals = {e.name for e in entries if e.name.startswith(bid + '-')
+                            and e.name.endswith('.state.json')}
         for item in batch['items']:
+            if journals is not None and f"{bid}-{item['index']}.state.json" not in journals:
+                continue
             path = self._state_path(bid,item['index'])
             if path.exists():
                 saved = json.loads(path.read_text(encoding='utf-8'))
@@ -194,13 +204,15 @@ class BatchService(ExtractionBatchMixin):
                     network=cloud or any(extract_url(i['source']) for i in sources))
         if cloud:
             plan['cloud_tracking_version'] = 1
-        if extraction_options is not None:
-            self._initialize_extraction(plan, extraction_options, collected_by_key or {})
-        plan_hash = documents.digest(encode(plan))
         with self.lock:
+            self._same_library()
             path = self._path(plan['batch_id'])
             if path.exists():
                 old = self._read(plan['batch_id'])
+                if extraction_options is not None:
+                    if old.get('workspace', {}).get('staging_digest') != extraction_options['staging_digest']:
+                        raise library.RevisionConflict('同一任务编号已有其他选择，原任务保留')
+                    return self.show(plan['batch_id'], limit=50)
                 comparable = deepcopy(plan)
                 if not old['plan'].get('cloud_tracking_version'):
                     # A replay of an old request preserves its old frozen policy;
@@ -213,6 +225,9 @@ class BatchService(ExtractionBatchMixin):
                 if old['plan_hash'] != documents.digest(encode(comparable)):
                     raise library.RevisionConflict('同一批次编号已用于其他输入，未重建或覆盖')
                 return self.show(plan['batch_id'])
+            if extraction_options is not None:
+                self._initialize_extraction(plan, extraction_options, collected_by_key or {})
+            plan_hash = documents.digest(encode(plan))
             frozen = deepcopy(plan)
             plan.update(plan=frozen, state='prepared', plan_hash=plan_hash, message='')
             self._save(plan)
@@ -245,7 +260,8 @@ class BatchService(ExtractionBatchMixin):
             cloud = batch.get('engine') in cloud_ids()
             if cloud and not cloud_upload_consent and not retired:
                 raise LocalTranscriptionJobError('CONFIRMATION_REQUIRED', 'CLOUD_AUDIO_UPLOAD_CONSENT_REQUIRED')
-            if batch_id in self.workers or batch['state'] == 'succeeded':
+            if (batch_id in self.workers or batch['state'] == 'succeeded'
+                    or (batch['kind'] == 'comments' and batch['state'] == 'partial')):
                 return self.show(batch_id)
             if batch['state'] != 'prepared' and not resume:
                 return self.show(batch_id)
@@ -259,6 +275,8 @@ class BatchService(ExtractionBatchMixin):
             self.forces[batch_id] = threading.Event()
             self.halts[batch_id] = threading.Event()
             batch.update(state='running', message='')
+            if batch['kind'] == 'comments':
+                batch['roots_ready'] = False
             batch['run_scope'] = sorted(scope) if scope is not None else None
             batch.pop('reason_code', None)
             if resume:
@@ -297,7 +315,7 @@ class BatchService(ExtractionBatchMixin):
         with self.lock:
             batch = self._read(batch_id)
             if batch.get('workspace'):
-                return self.show_extraction(batch_id, offset, 50 if limit is None else limit, include_hidden, locate_index)
+                return self.show_extraction(batch_id, offset, 50 if limit is None else limit, include_hidden, locate_index, stored=batch)
             if batch['state'] == 'running' and batch_id not in self.workers:
                 batch.update(state='interrupted', message='上次批次已中断，已保存结果保留；请显式恢复')
                 for item in batch['items']:
@@ -318,10 +336,13 @@ class BatchService(ExtractionBatchMixin):
             provider = PRESETS.get(batch.get('engine'))
             local_recovery = sum(i['state'] not in {'succeeded','duplicate','skipped'}
                 and self._result_path(batch_id,i['index']).exists() for i in batch['items']) if provider and provider.retired else 0
+            if batch['kind'] == 'comments' and batch['state'] in ('partial', 'succeeded'):
+                total = counts['collected'] = batch['summary']['root_count']
+                progress = 100
             if limit is not None:
                 batch['items'] = batch['items'][offset:offset+limit]
             return {**batch, 'counts': counts, 'progress': round(progress, 1), 'total': total,
-                    'offset':offset, 'has_more':limit is not None and offset+limit < total,
+                    'offset':offset, 'has_more':batch['kind'] != 'comments' and limit is not None and offset+limit < total,
                     'unconfirmed_count':unknown,
                     'local_recovery_count':local_recovery,
                     'upload_notice': ('此云端转录服务已移除，历史文稿和已保存结果保留，不再上传。' if provider and provider.retired else
@@ -330,8 +351,15 @@ class BatchService(ExtractionBatchMixin):
     def _batch_paths(self):
         return sorted([*self.root.glob('batch-*.json'), *self.root.glob('extract-*.json')])
 
+    def _history_view(self, bid, **kwargs):
+        try:
+            return self.show(bid, **kwargs)
+        except RECORD_ERRORS:
+            return dict(batch_id=bid, unavailable=True, items=[],
+                        message='此任务记录暂时无法读取，原记录已保留')
+
     def list(self):
-        return [self.show(p.stem,limit=0) for p in self._batch_paths()
+        return [self._history_view(p.stem,limit=0) for p in self._batch_paths()
                 if not p.name.endswith(('.result.json','.state.json','.extract-result.json'))]
 
     def poll(self, pages=None, after=''):
@@ -345,11 +373,11 @@ class BatchService(ExtractionBatchMixin):
         paths=[path for path in self._batch_paths() if path.stem>after
                and not path.name.endswith(('.result.json','.state.json','.extract-result.json'))]
         for position,path in enumerate(paths):
-            row=self.show(path.stem,offset=pages.get(path.stem,0),limit=50)
+            row=self._history_view(path.stem,offset=pages.get(path.stem,0),limit=50)
             if row.get('workspace'):
                 offset=min(pages.get(path.stem,0),max(0,row['total']-1))//25*25
                 if offset!=row['offset']:
-                    row=self.show(path.stem,offset=offset,limit=50)
+                    row=self._history_view(path.stem,offset=offset,limit=50)
             else:
                 row['items']=[]
             encoded=len(json.dumps(row).encode())
@@ -428,6 +456,10 @@ class BatchService(ExtractionBatchMixin):
         cloud_engine = None
         try:
             batch = self._read(bid)
+            if batch['kind'] == 'comments':
+                from .comments import run_collection
+                run_collection(self, batch, cancel)
+                return
             if batch['kind'] == 'collection':
                 self._collect(batch, cancel)
                 return
@@ -452,14 +484,13 @@ class BatchService(ExtractionBatchMixin):
                     with self.lock:
                         attempts = []
                         for path in self._batch_paths():
-                            if path.name.endswith(('.state.json','.result.json')):
+                            if path.name.endswith(('.state.json','.result.json','.extract-result.json')):
                                 continue
                             prior = self._read(path.stem)
-                            if prior.get('engine') != batch['engine']:
-                                continue
                             for item in prior['items']:
                                 for attempt in [*[a.get('cloud_attempt',{}) for a in item.get('attempts',[])],*item.get('cloud_attempt_history',[]),item.get('cloud_attempt',{})]:
-                                    if attempt.get('model') == cloud_engine.model:
+                                    if (attempt and attempt.get('provider', prior.get('engine')) == batch['engine']
+                                            and attempt.get('model') == cloud_engine.model):
                                         attempts.append(attempt)
                         cloud_engine.gate.seed_audio(attempts)
             with batch_context(bid):
@@ -738,6 +769,9 @@ class BatchService(ExtractionBatchMixin):
         identity(request_id)
         plan = dict(batch_id='batch-' + request_id, kind='collection', source=entry.identity.canonical_url,
                     mode=mode, limit=limit, browser_mode=browser_mode, library_root=self.library_root, network=True, items=[])
+        return self.prepare_collection_plan(plan)
+
+    def prepare_collection_plan(self, plan):
         plan_hash = documents.digest(encode(plan))
         with self.lock:
             if self._path(plan['batch_id']).exists():

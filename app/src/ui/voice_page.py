@@ -776,30 +776,17 @@ class _VoiceLibraryModal(QDialog):
 
     def __init__(self, parent: QWidget):
         shell = parent.window()
-        super().__init__(shell, Qt.Dialog | Qt.FramelessWindowHint)
+        super().__init__(shell)
+        self.setParent(shell, Qt.Widget)
         self.shell = shell
         self.setObjectName("voiceLibraryModal")
         self.setWindowTitle("音色库")
-        # Keep this dialog non-native-modal so the in-window backdrop can own
-        # outside-click dismissal without macOS replacing the shell with a
-        # separate full-window white dialog surface.
-        self.setWindowModality(Qt.NonModal)
-        self.setModal(False)
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_DeleteOnClose, True)
         self.setAccessibleName("音色库")
-        self._blur_effect: QGraphicsBlurEffect | None = None
-        self._blur_target: QWidget | None = None
-        self._cleaned_up = False
-
-        self.backdrop = QWidget(shell)
-        self.backdrop.setObjectName("voiceLibraryBackdrop")
-        self.backdrop.setAttribute(Qt.WA_StyledBackground, True)
-        self.backdrop.setAccessibleName("关闭音色库")
-        self.backdrop.hide()
-
-        mask = QColor(T.INK)
-        mask_red, mask_green, mask_blue, mask_alpha = mask.red(), mask.green(), mask.blue(), 62
+        self._scene = QPixmap()
+        self._previous_focus: QWidget | None = None
+        self._mask_color = QColor(T.INK)
+        self._mask_color.setAlpha(62)
         self.setStyleSheet(
             T.QSS
             + "QDialog#voiceLibraryModal{background:transparent;border:none;}"
@@ -810,10 +797,6 @@ class _VoiceLibraryModal(QDialog):
             f"QFrame#voiceLibraryRow{{background:{T.CARD};border:1px solid {T.LINE_SOFT};border-radius:12px;}}"
             f"QFrame#voiceLibraryRow:hover{{background:{T.HOVER_RAISE};border-color:{T.TERRA_SOFT};}}"
         )
-        self.backdrop.setStyleSheet(
-            f"QWidget#voiceLibraryBackdrop{{background:rgba({mask_red},{mask_green},{mask_blue},{mask_alpha});}}"
-        )
-
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
@@ -853,29 +836,38 @@ class _VoiceLibraryModal(QDialog):
         self.body_layout = QVBoxLayout()
         self.body_layout.setSpacing(12)
         self.surface_layout.addLayout(self.body_layout, 1)
-        outer.addWidget(self.surface, 1)
+        outer.addWidget(self.surface, 0, Qt.AlignCenter)
         self.finished.connect(self._cleanup)
 
-    def showEvent(self, event) -> None:  # noqa: N802 - Qt API
-        self._cleaned_up = False
-        self.backdrop.setGeometry(self.shell.rect())
-        self.backdrop.show()
-        self.backdrop.raise_()
-        if self.shell.graphicsEffect() is None:
-            self._blur_effect = QGraphicsBlurEffect(self.shell)
-            self._blur_effect.setBlurRadius(6.0)
-            self.shell.setGraphicsEffect(self._blur_effect)
-            self._blur_target = self.shell
+    def present(self) -> None:
+        self._previous_focus = self.shell.focusWidget()
+        # Capture before showing the overlay. The blur never changes the shell's
+        # drawing or includes the library card in its own background.
+        scene = self.shell.grab()
+        if not scene.isNull():
+            self._scene = scene.scaled(
+                max(1, scene.width() // 12),
+                max(1, scene.height() // 12),
+                Qt.IgnoreAspectRatio,
+                Qt.SmoothTransformation,
+            )
         self._fit_to_shell()
-        app = QApplication.instance()
-        if app is not None:
-            app.installEventFilter(self)
-        super().showEvent(event)
+        # Keep the filters on known widgets. App-wide filtering can crash
+        # PySide while converting an unrelated native event.
+        self.shell.installEventFilter(self)
+        self.installEventFilter(self)
+        self.show()
         self.raise_()
-        self.activateWindow()
+        self.close_button.setFocus(Qt.OtherFocusReason)
 
-    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
-        super().resizeEvent(event)
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().paintEvent(event)
+        painter = QPainter(self)
+        if not self._scene.isNull():
+            painter.setRenderHint(QPainter.SmoothPixmapTransform)
+            painter.drawPixmap(self.rect(), self._scene)
+        painter.fillRect(event.rect(), self._mask_color)
+        painter.end()
 
     def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt API
         if event.key() == Qt.Key_Escape:
@@ -885,61 +877,51 @@ class _VoiceLibraryModal(QDialog):
         super().keyPressEvent(event)
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt API
-        if self.property("childWorkflow"):
-            return super().eventFilter(watched, event)
-        if watched is self.shell and event.type() in (QEvent.Move, QEvent.Resize):
-            self.backdrop.setGeometry(self.shell.rect())
-            self._fit_to_shell()
-            return False
-        if event.type() == QEvent.MouseButtonPress and self.isVisible():
-            if watched is self.backdrop:
+        if watched is self.shell:
+            if event.type() == QEvent.Resize:
+                self._fit_to_shell()
+                QTimer.singleShot(0, self, self.raise_)
+            elif event.type() == QEvent.Hide and not self.isHidden():
                 self.reject()
-                event.accept()
-                return True
-            point = event.globalPosition().toPoint()
-            if watched is self and not self.surface.rect().contains(self.surface.mapFromGlobal(point)):
-                self.reject()
-                event.accept()
-                return True
-            if not self.frameGeometry().contains(point):
-                self.reject()
+        elif watched is self and event.type() == QEvent.MouseButtonPress:
+            if not self.surface.geometry().contains(event.position().toPoint()):
+                if not self.property("childWorkflow"):
+                    self.reject()
                 event.accept()
                 return True
         return super().eventFilter(watched, event)
 
-    def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
-        self._cleanup()
-        super().closeEvent(event)
+    def focusNextPrevChild(self, forward: bool) -> bool:  # noqa: N802 - Qt API
+        current = QApplication.focusWidget() or self
+        cursor = current
+        while True:
+            cursor = cursor.nextInFocusChain() if forward else cursor.previousInFocusChain()
+            if cursor is current:
+                return False
+            if (self.isAncestorOf(cursor) and cursor.isVisible() and cursor.isEnabled()
+                    and cursor.focusPolicy() & Qt.TabFocus):
+                cursor.setFocus(Qt.TabFocusReason if forward else Qt.BacktabFocusReason)
+                return True
 
     def _fit_to_shell(self) -> None:
-        horizontal_margin = 46 if self.shell.width() >= 720 else 18
-        vertical_margin = 38 if self.shell.height() >= 620 else 18
-        target_width = min(920, max(280, self.shell.width() - horizontal_margin * 2))
-        target_height = min(700, max(280, self.shell.height() - vertical_margin * 2))
-        self.setFixedSize(target_width, target_height)
-        shell_center = self.shell.mapToGlobal(self.shell.rect().center())
-        self.move(
-            shell_center.x() - target_width // 2,
-            shell_center.y() - target_height // 2,
+        horizontal_margin = 68 if self.shell.width() >= 720 else 40
+        vertical_margin = 60 if self.shell.height() >= 620 else 40
+        self.surface.setFixedSize(
+            min(876, max(236, self.shell.width() - horizontal_margin * 2)),
+            min(656, max(236, self.shell.height() - vertical_margin * 2)),
         )
+        self.setGeometry(self.shell.rect())
 
     def _cleanup(self, *_args) -> None:
-        if self._cleaned_up:
-            return
-        self._cleaned_up = True
-        app = QApplication.instance()
-        if app is not None:
-            app.removeEventFilter(self)
-        self.backdrop.hide()
-        self.backdrop.deleteLater()
-        if (
-            self._blur_target is not None
-            and self._blur_effect is not None
-            and self._blur_target.graphicsEffect() is self._blur_effect
-        ):
-            self._blur_target.setGraphicsEffect(None)
-        self._blur_effect = None
-        self._blur_target = None
+        self.shell.removeEventFilter(self)
+        self.removeEventFilter(self)
+        self._scene = QPixmap()
+        previous, self._previous_focus = self._previous_focus, None
+        try:
+            if previous is not None and previous.isVisible():
+                previous.setFocus(Qt.OtherFocusReason)
+        except RuntimeError:
+            pass  # The original control may have been rebuilt while the library was open.
 
 
 # 情感控制方式（五选一，按产品入口顺序固定）
@@ -2233,7 +2215,7 @@ QLabel#srcEmpty {{ font-size:12px; color:{T.INK_FAINT}; }}
         super().resizeEvent(event)
         self._sync_page_header_layout()
         self._reflow_emotion_buttons()
-        QTimer.singleShot(0, self._reflow_indextts2_workbench)
+        QTimer.singleShot(0, self, self._reflow_indextts2_workbench)
 
     def _reflow_indextts2_workbench(self) -> None:
         self._sync_page_header_layout()
@@ -3029,15 +3011,9 @@ QLabel#srcEmpty {{ font-size:12px; color:{T.INK_FAINT}; }}
         existing = self._voice_library_dialog
         if existing is not None and existing.isVisible():
             existing.raise_()
-            existing.activateWindow()
             return
 
         dlg = _VoiceLibraryModal(self)
-        # The library opened from the manage control is a true window-modal
-        # workflow.  The dialog class stays reusable for non-modal previews,
-        # while this product entry point blocks background interaction.
-        dlg.setWindowModality(Qt.WindowModal)
-        dlg.layout().setContentsMargins(22, 22, 22, 22)
         self._voice_library_dialog = dlg
         from .voice_library import VoiceLibraryController
         dlg.controller = VoiceLibraryController(self, combo, dlg)
@@ -3047,7 +3023,7 @@ QLabel#srcEmpty {{ font-size:12px; color:{T.INK_FAINT}; }}
                 self._voice_library_dialog = None
 
         dlg.finished.connect(clear_dialog_ref)
-        dlg.show()
+        dlg.present()
 
     def _build_indextts2_status_banner(self) -> QWidget:
         banner = QFrame()
@@ -5693,7 +5669,7 @@ QLabel#srcEmpty {{ font-size:12px; color:{T.INK_FAINT}; }}
             self.main.library_page.refresh()
         self._update_indextts2_generate_state()
         if self.isVisible() and self.panel_stack.currentIndex() == 0:
-            QTimer.singleShot(0, lambda: self.page_scroll.ensureWidgetVisible(self.indextts2_player_bar))
+            QTimer.singleShot(0, self, lambda: self.page_scroll.ensureWidgetVisible(self.indextts2_player_bar))
         notify = getattr(self.main, "_notify_task_completed", None)
         if notify is not None:
             notify(page_index=4)

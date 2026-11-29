@@ -14,6 +14,168 @@ from tests.test_live_recording import until
 
 
 class ExtractionBatchTests(unittest.TestCase):
+    def test_received_cloud_text_without_checkpoint_requires_explicit_resend(self):
+        calls = []
+        def runner(item, batch, *args):
+            calls.append(item['index'])
+            return Transcript('核对后重新识别', [], engine=batch['engine'])
+        service = BatchService(None, runner=runner)
+        plan = self.stage(service, engine='dashscope')
+        batch = service._read(plan['batch_id'])
+        item = batch['items'][0]
+        item.update(state='running', attempt_id='first', attempt_selection=item['selection'],
+                    cloud_attempt={'state':'received'})
+        item['assets']['text']['state'] = 'pending_save'
+        service._save(batch, item)
+        recovered = BatchService(None, runner=runner)
+        status = recovered.show(plan['batch_id'])['items'][0]
+        self.assertEqual((status['state'],status['assets']['text']['state']), ('recovery_required','unknown'))
+        consent = dict(network_consent=True, cloud_upload_consent=True)
+        for action in ('start', 'retry', 'check'):
+            self.control(recovered, plan, action, [0], **consent)
+            until(lambda: not recovered.workers)
+        with self.assertRaises(ValueError):
+            self.control(recovered, plan, 'retry_unknown', [0], **consent)
+        self.assertEqual(calls, [])
+        self.control(recovered, plan, 'retry_unknown', [0], retry_unknown_confirmed=True, **consent)
+        until(lambda: not recovered.workers)
+        self.assertEqual(calls, [0])
+
+    def test_damaged_record_does_not_block_unrelated_tasks_or_override_cloud_budget(self):
+        from types import SimpleNamespace
+        from src.core.engines.cloud_limits import RateGate, policy_for
+        from src.core.agent_workspace.extraction_batches import UsageHistoryUnavailable
+        service = BatchService(None, runner=lambda item,batch,*args: Transcript('好', [], engine=batch['engine']))
+        broken = self.stage(service)
+        path = service._path(broken['batch_id'])
+        path.write_bytes(b'{')
+        plan = service.stage_extraction('healthy', [dict(source='https://example.com/new.mp4')])
+        self.control(service, plan, 'start', [0], network_consent=True)
+        until(lambda: not service.workers)
+        rows = {r['batch_id']:r for r in service.poll()['batches']}
+        self.assertTrue(rows[broken['batch_id']]['unavailable'])
+        self.assertEqual(rows[plan['batch_id']]['counts']['succeeded'], 1)
+        gate = RateGate()
+        engine = SimpleNamespace(gate=gate, model='fixture')
+        service._seed_extraction_usage(engine, 'dashscope')
+        gate.attach(policy_for('dashscope', overrides={'requests_per_day':10}))
+        with self.assertRaises(UsageHistoryUnavailable):
+            service._seed_extraction_usage(engine, 'dashscope')
+        self.assertEqual(path.read_bytes(), b'{')
+
+    def test_retranscription_checks_the_original_bytes_during_admission(self):
+        source = self.root/'recording.wav'
+        source.write_bytes(b'old take')
+        service = BatchService(None)
+        original = service.stage_extraction('originalaudio', [dict(source=str(source))])
+        source_hash = original['items'][0]['local_source']['sha256']
+        row = dict(source=str(source), new_text=True, expected_source_sha256=source_hash)
+        fresh = service.stage_extraction('newaudio', [row], engine='local_whisper_mlx')
+        self.assertEqual(fresh['items'][0]['state'], 'draft')
+        source.write_bytes(b'new take')
+        with self.assertRaisesRegex(ValueError, '原文件已被替换'):
+            service.stage_extraction('replacedtake', [row])
+        self.assertFalse(service._path('extract-replacedtake').exists())
+
+    def test_replaced_local_file_can_be_added_while_old_snapshot_is_pending(self):
+        path = self.root/'interview.wav'
+        path.write_bytes(b'first')
+        calls = []
+        def runner(item,batch,*args):
+            calls.append(path.read_bytes())
+            return Transcript('新录音', [], engine=batch['engine'])
+        service = BatchService(None, runner=runner)
+        stage = lambda key: service.stage_extraction(key,[dict(source=str(path))])
+        original = stage('original')
+        self.assertEqual(stage('unchanged')['items'][0]['state'], 'duplicate')
+        path.write_bytes(b'later')
+        replacement = stage('replacement')
+        self.assertEqual(replacement['items'][0]['state'], 'draft')
+        for plan in (original, replacement):
+            self.control(service,plan,'start',[0])
+            until(lambda: not service.workers)
+        self.assertEqual(calls, [b'later'])
+        self.assertEqual(service.show(original['batch_id'])['items'][0]['state'], 'failed')
+
+    def test_remounted_original_asset_recovers_without_accepting_a_replacement(self):
+        directory = self.root/'media'
+        directory.mkdir()
+        video = directory/'saved.mp4'
+        def runner(item,batch,*args):
+            video.write_bytes(b'movie')
+            return Transcript('', [], meta={'extraction_assets':{'video':str(video)}})
+        service = BatchService(None, runner=runner)
+        plan = service.stage_extraction('remount',[dict(source='https://example.com/a.mp4',
+            outputs=['video'], media_directory=str(directory))])
+        self.control(service,plan,'start',[0],network_consent=True)
+        until(lambda: not service.workers)
+        detached = directory.rename(self.root/'detached')
+        state = lambda: service.show(plan['batch_id'])['items'][0]['state']
+        self.assertEqual(state(), 'failed')
+        directory.mkdir()
+        video.write_bytes(b'other')
+        self.assertEqual(state(), 'failed')
+        directory.rename(self.root/'replacement')
+        detached.rename(directory)
+        self.assertEqual(state(), 'succeeded')
+
+    def test_disabled_link_download_blocks_links_and_allows_local_files(self):
+        from src.config import AppConfig
+        calls = []
+        def runner(item,batch,*args):
+            calls.append(item['source'])
+            return Transcript('本地录音', [], engine=batch['engine'])
+        with patch('src.config._CONFIG_PATH',self.root/'preferences'/'config.json'):
+            self.assertTrue(AppConfig(enable_link_download=False).save())
+            service = BatchService(None, runner=runner)
+            link = self.stage(service)
+            with self.assertRaisesRegex(ValueError,'链接'):
+                self.control(service,link,'start',[0],network_consent=True)
+            file = self.root/'local.wav'
+            file.write_bytes(b'test')
+            local = service.stage_extraction('local',[dict(source=str(file))])
+            self.control(service,local,'start',[0])
+            until(lambda: not service.workers)
+            self.assertEqual(calls, [str(file)])
+
+    def test_metadata_only_change_preserves_video_but_changed_bytes_do_not(self):
+        import os
+        video = self.root/'video.mp4'
+        video.write_bytes(b'original')
+        service = BatchService(None,runner=lambda *args:Transcript('', [], meta={
+            'extraction_assets':{'video':str(video)}}))
+        plan = service.stage_extraction('timestamp',[dict(source='https://example.com/a.mp4',
+            outputs=['video'],media_directory=str(self.root))])
+        self.control(service,plan,'start',[0],network_consent=True)
+        until(lambda:not service.workers)
+        item = lambda:service.show(plan['batch_id'])['items'][0]
+        old = video.stat()
+        os.utime(video,ns=(old.st_atime_ns,old.st_mtime_ns+5_000_000_000))
+        self.assertEqual(item()['state'],'succeeded')
+        video.write_bytes(b'replaced')
+        self.assertEqual(item()['state'],'failed')
+        video.write_bytes(b'original')
+        self.assertEqual(item()['state'],'succeeded')
+
+    def test_old_ready_media_remains_visible_when_metadata_upgrade_cannot_be_written(self):
+        video = self.root/'old.mp4'
+        video.write_bytes(b'old video')
+        service = BatchService(None,runner=lambda *a:None)
+        plan = service.stage_extraction('old-format',[dict(source='https://example.com/a.mp4',
+            outputs=['video'],media_directory=str(self.root))])
+        batch = service._read(plan['batch_id'])
+        batch['state'] = batch['items'][0]['state'] = 'succeeded'
+        batch['items'][0]['assets']['video'] = dict(state='ready',path=str(video))
+        service._save(batch)
+        previous = service._path(plan['batch_id']).read_bytes()
+        with patch.object(service,'_save',side_effect=OSError('disk full')), \
+                patch('src.core.agent_workspace.extraction_batches._file_checksum',
+                      side_effect=AssertionError('查询旧任务不应从头读取视频')):
+            row = service.poll()['batches'][0]
+        self.assertFalse(row.get('unavailable'))
+        self.assertEqual(row['items'][0]['assets']['video']['state'],'ready')
+        self.assertEqual(service._path(plan['batch_id']).read_bytes(),previous)
+
     def test_combined_poll_reads_each_batch_once_and_keeps_requested_page(self):
         service=BatchService(None)
         first=service.stage_extraction('poll-first',[dict(source=f'https://example.com/{i}.mp4',outputs=['text']) for i in range(120)],group=True)
@@ -69,6 +231,49 @@ class ExtractionBatchTests(unittest.TestCase):
         versions = {str(i):current['items'][i]['version'] for i in indices} if indices is not None else None
         return service.control_extraction(f'control-{self.sequence}', current['batch_id'],
             current['plan_hash'], action, indices, versions, **kwargs)
+
+    def test_same_card_repeat_preserves_committed_results_and_requires_cloud_consent(self):
+        calls = []
+        video = self.root / '作品.mp4'
+        def runner(item, batch, *args):
+            outputs = item['requested_outputs']
+            calls.append((outputs, item['attempt_selection']['prefer_subtitles']))
+            if len(calls) == 2:
+                raise ValueError('模型未能读取音频')
+            assets = {}
+            if 'video' in outputs:
+                video.write_bytes(b'original')
+                assets['video'] = str(video)
+            return Transcript('第一稿' if len(calls) == 1 else '第二稿', [], engine=batch['engine'],
+                              meta={'extraction_assets': assets})
+        service = BatchService(None, runner=runner)
+        plan = service.stage_extraction('same-card', [dict(source='https://example.com/work',
+            outputs=['text','video'], prefer_subtitles=True)], media_directory=str(self.root))
+        def run(action):
+            self.control(service, plan, action, [0], network_consent=True)
+            until(lambda: not service.workers)
+            return service.show(plan['batch_id'])['items'][0]
+        original = run('start')
+        eid = original['document_id']
+        self.assertTrue(eid)
+        service.configure_extraction('switch', plan['batch_id'], plan['plan_hash'], engine='dashscope')
+        with self.assertRaisesRegex(ValueError,'上传'):
+            self.control(service, plan, 'reextract', [0], network_consent=True)
+        self.assertEqual(len(calls), 1)
+        service.configure_extraction('local', plan['batch_id'], service.show(plan['batch_id'])['plan_hash'],
+                                     engine='local_whisper_mlx')
+        failed = run('reextract')
+        self.assertEqual((failed['state'], failed['document_id']), ('failed', eid))
+        self.assertEqual(failed['assets']['video'], original['assets']['video'])
+        self.assertIn('第一稿', library.load_markdown(eid))
+        # Reload the service to exercise the saved card, including its previous result.
+        service = BatchService(None, runner=runner)
+        second = run('reextract')
+        self.assertEqual((second['state'], second['document_id']), ('succeeded', eid))
+        self.assertEqual(calls, [(['text','video'], True), (['text'], False), (['text'], False)])
+        self.assertEqual(video.read_bytes(), b'original')
+        self.assertIn('第二稿', library.load_markdown(eid))
+        self.assertEqual(library.load(eid).meta['extraction_assets']['video'], str(video))
 
     def test_cli_stage_discovery_and_mixed_per_item_roundtrip(self):
         runtime = cli_fixtures.ExpansionTests.runtime(self, lambda item,*args:Transcript('正文',[],engine='local_sensevoice_q8'))
@@ -129,6 +334,27 @@ class ExtractionBatchTests(unittest.TestCase):
         self.assertTrue(library.load(item['document_id']).text.endswith('完整文案\n'))
         self.assertEqual(item['assets']['video']['path'],str(video))
 
+    def test_missing_saved_asset_becomes_retryable_without_repeating_text(self):
+        video=self.root/'saved.mp4';video.write_bytes(b'video')
+        calls=[]
+        def runner(item,batch,*args):
+            calls.append(item['requested_outputs'])
+            if 'video' in item['requested_outputs']:
+                video.write_bytes(b'video')
+            return Transcript('保留文案',[],engine=batch['engine'],meta={'extraction_assets':{'video':str(video)}})
+        service=BatchService(None,runner=runner)
+        plan=service.stage_extraction('missing-asset',[dict(source='https://example.com/a.mp4',outputs=['text','video'],media_directory=str(self.root))])
+        self.control(service,plan,'start',[0],network_consent=True)
+        until(lambda:not service.workers)
+        video.unlink()
+        item=service.show(plan['batch_id'])['items'][0]
+        self.assertEqual(item['assets']['video']['state'],'failed')
+        self.assertEqual(item['assets']['text']['state'],'ready')
+        self.assertEqual(item['state'],'failed')
+        self.control(service,plan,'retry',[0],network_consent=True)
+        until(lambda:not service.workers)
+        self.assertEqual(calls,[['text','video'],['video']])
+        self.assertEqual(service.show(plan['batch_id'])['items'][0]['assets']['video']['state'],'ready')
 
     def test_deleted_document_can_be_supplemented_without_repeating_saved_media(self):
         video=self.root/'retained.mp4';video.write_bytes(b'video')
@@ -158,6 +384,70 @@ class ExtractionBatchTests(unittest.TestCase):
         self.assertIsNone(library.load(original))
         self.assertEqual(item['assets']['text']['state'],'ready')
 
+    def test_resume_with_existing_manuscript_only_fills_missing_cover(self):
+        url = 'https://example.com/paused.mp4'
+        eid = library.save(Transcript('已有文稿', [], source=url), '旧稿')
+        cover = self.root / 'resumed.jpg'
+        calls = []
+        def runner(item, batch, *args):
+            calls.append(item['requested_outputs'])
+            cover.write_bytes(b'cover')
+            return Transcript('', [], meta={'extraction_assets': {'cover': str(cover)}})
+        service = BatchService(None, runner=runner)
+        plan = service.stage_extraction('paused-cover', [dict(source=url, outputs=['text', 'cover'],
+            media_directory=str(self.root))], engine='dashscope')
+        self.control(service, plan, 'pause', [0])
+        self.control(service, plan, 'resume', [0], network_consent=True)
+        until(lambda: not service.workers)
+        item = service.show(plan['batch_id'])['items'][0]
+        self.assertEqual((item['state'], item['document_id']), ('succeeded', eid))
+        self.assertEqual(calls, [['cover']])
+
+    def test_gui_cover_retry_cannot_authorize_text_after_library_change(self):
+        from types import SimpleNamespace
+        from src.ui.extraction.batches import WorkspaceBatches
+
+        cover = self.root / 'cover.jpg'
+        runs = []
+        def runner(item, batch, *args):
+            outputs = item['requested_outputs']
+            runs.append(outputs)
+            cover.write_bytes(b'cover')
+            return Transcript('测试文稿' if 'text' in outputs else '', [], engine=batch['engine'],
+                              meta={'extraction_assets': {'cover': str(cover)}})
+        service = BatchService(None, runner=runner)
+        plan = service.stage_extraction('cover-race', [dict(source='https://example.com/video.mp4',
+            outputs=['text', 'cover'], media_directory=str(self.root))], engine='dashscope')
+        bid = plan['batch_id']
+        self.control(service, plan, 'start', [0], network_consent=True, cloud_upload_consent=True)
+        until(lambda: not service.workers)
+        cover.unlink()
+        view = service.show(bid)
+        self.assertEqual(view['items'][0]['assets']['text']['state'], 'ready')
+        ui = SimpleNamespace(main=None, views={bid: view},
+            _row=lambda bid, i: (ui.views[bid], ui.views[bid]['items'][i]),
+            _submit=lambda op, args, *rest, **kw: service.control_extraction(**args))
+        with patch('src.ui.dialogs.confirm') as confirm:
+            WorkspaceBatches.control(ui, bid, 'retry', [0])
+            until(lambda: not service.workers)
+            self.assertEqual(runs[-1], ['cover'])
+            cover.unlink()
+            ui.views[bid] = service.show(bid)
+            library.delete(ui.views[bid]['items'][0]['document_id'])
+            with self.assertRaisesRegex(ValueError, '请明确确认'):
+                WorkspaceBatches.control(ui, bid, 'retry', [0])
+            confirm.assert_not_called()
+            self.assertFalse(service.workers)
+            ui.views[bid] = service.show(bid)
+            confirm.return_value = False
+            WorkspaceBatches.control(ui, bid, 'retry', [0])
+            self.assertEqual(len(runs), 2)
+            confirm.return_value = True
+            WorkspaceBatches.control(ui, bid, 'retry', [0])
+            until(lambda: not service.workers)
+            self.assertEqual(confirm.call_count, 2)
+            self.assertEqual(runs, [['text', 'cover'], ['cover'], ['text', 'cover']])
+
 
     def test_configuration_is_per_work_stale_edits_and_queued_edits_fail(self):
         entered,release = threading.Event(),threading.Event()
@@ -184,7 +474,11 @@ class ExtractionBatchTests(unittest.TestCase):
     def test_no_fixed_count_limit_and_paged_results_preserve_identity(self):
         service=BatchService(None,runner=lambda *a:self.fail('准备和查询不能执行'))
         plan=self.stage(service,1201,group=True)
-        page=service.show(plan['batch_id'],offset=1198,limit=3)
+        with patch.object(service,'_read',wraps=service._read) as manifest, \
+                patch.object(service,'_state_path',wraps=service._state_path) as journals:
+            page=service.show(plan['batch_id'],offset=1198,limit=3)
+        manifest.assert_called_once()
+        journals.assert_not_called()
         self.assertEqual(page['total'],1201)
         self.assertEqual([i['index'] for i in page['items']],[1198,1199,1200])
         self.assertFalse(page['has_more'])
@@ -224,25 +518,48 @@ class ExtractionBatchTests(unittest.TestCase):
         self.assertEqual(calls,before)
 
     def test_unknown_text_does_not_block_an_explicit_media_only_supplement(self):
+        from types import SimpleNamespace
+        from src.ui.extraction.batches import WorkspaceBatches
         from src.core.engines.cloud_http import CloudFailure
         video=self.root/'supplement.mp4';video.write_bytes(b'video')
+        cover=self.root/'supplement.jpg';cover.write_bytes(b'cover')
         calls=[]
         def runner(item,batch,*args):
             calls.append(item['requested_outputs'])
             if len(calls)==1:raise CloudFailure('unknown')
-            return Transcript('',[],meta={'extraction_assets':{'video':str(video)}})
-        service=BatchService(None,runner=runner);plan=self.stage(service,engine='dashscope')
+            if 'text' in item['requested_outputs']:
+                return Transcript('再次确认后的文案', [])
+            return Transcript('',[],meta={'extraction_assets':{'video':str(video),'cover':str(cover)}})
+        service=BatchService(None,runner=runner)
+        plan=service.stage_extraction('unknown-audio', [dict(source='https://example.com/work.mp4',
+            outputs=['text'], media_directory=str(self.root))], engine='dashscope')
         self.control(service,plan,'start',[0],network_consent=True,cloud_upload_consent=True)
         until(lambda:not service.workers)
         item=service.show(plan['batch_id'])['items'][0]
-        service.configure_extraction('supplement',plan['batch_id'],plan['plan_hash'],
-            [dict(index=0,version=item['version'],outputs=['text','video'],media_directory=str(self.root))])
+        ui = SimpleNamespace(_row=lambda *_: (plan, item), _accept=None,
+                             _submit=lambda op, args, *_, **kw: service.configure_extraction(**args()))
+        original = item['selection']['prefer_subtitles']
+        with self.assertRaisesRegex(ValueError, '字幕策略'):
+            WorkspaceBatches.configure_choices(ui, plan['batch_id'], 0, ['video'], not original)
+        WorkspaceBatches.configure_choices(ui, plan['batch_id'], 0, ['video', 'cover'], original)
         self.control(service,plan,'start',[0],network_consent=True)
         until(lambda:not service.workers)
         item=service.show(plan['batch_id'])['items'][0]
-        self.assertEqual(calls,[['text'],['video']])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(set(calls[-1]), {'video', 'cover'})
         self.assertEqual(item['assets']['text']['state'],'unknown')
         self.assertEqual(item['assets']['video']['state'],'ready')
+        self.assertEqual(item['assets']['cover']['state'],'ready')
+        ui.main = None
+        ui.views = {plan['batch_id']: service.show(plan['batch_id'])}
+        ui._submit = lambda op, args, *_, **kw: service.control_extraction(**args)
+        with patch('src.ui.dialogs.confirm', side_effect=[True, False]):
+            WorkspaceBatches.control(ui, plan['batch_id'], 'retry_unknown', [0])
+        self.assertEqual(len(calls), 2)
+        with patch('src.ui.dialogs.confirm', side_effect=[True, True]):
+            WorkspaceBatches.control(ui, plan['batch_id'], 'retry_unknown', [0])
+        until(lambda:not service.workers)
+        self.assertEqual(calls[2:], [['text']])
 
     def test_media_only_uses_no_asr_key_and_empty_choice_is_not_completed(self):
         video=self.root/'saved-video.mp4';video.write_bytes(b'video')

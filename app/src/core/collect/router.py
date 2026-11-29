@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from urllib.parse import SplitResult, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qs, urlsplit, urlunsplit
 
 from .contracts import LinkIdentity
 
@@ -59,22 +59,27 @@ def _parse_candidate(url: str) -> LinkIdentity:
     if host == "v.douyin.com":
         return LinkIdentity("douyin", "unknown", canonical, "", "probable")
     if _host_is(host, "douyin.com") or _host_is(host, "iesdouyin.com"):
+        shared = re.fullmatch(r"/share/(video|note)/([0-9]{1,64})/?", path)
+        work = shared or re.fullmatch(rf"/(video|note)/({_DOUYIN_ID})/?", path, re.IGNORECASE)
+        modal = parse_qs(parts.query, keep_blank_values=True).get("modal_id")
+        if modal is not None:
+            if len(modal) != 1 or not re.fullmatch(r"[0-9]{1,64}", modal[0]) or (work and work[2] != modal[0]):
+                return _unknown("ambiguous_link")
+            if not work:
+                return LinkIdentity("douyin", "work", "https://www.douyin.com/video/" + modal[0], modal[0], "exact")
+        if work:
+            if shared:
+                canonical = f"https://www.douyin.com/{work[1]}/{work[2]}"
+            return LinkIdentity("douyin", "work", canonical, work[2], "exact")
         homepage = re.fullmatch(r"/share/user/(MS4w[\w-]+)/?", path)
         if homepage:
             return LinkIdentity("douyin", "homepage",
                                 "https://www.douyin.com/user/" + homepage[1], homepage[1], "exact")
-        work = re.fullmatch(r"/share/video/([0-9]{1,64})/?", path)
-        if work:
-            return LinkIdentity("douyin", "work",
-                                "https://www.douyin.com/video/" + work[1], work[1], "exact")
-    if _host_is(host, "douyin.com"):
-        homepage = re.fullmatch(rf"/user/({_DOUYIN_ID})/?", path, re.IGNORECASE)
-        if homepage:
-            return LinkIdentity("douyin", "homepage", canonical, homepage.group(1), "exact")
-        work = re.fullmatch(rf"/video/({_DOUYIN_ID})/?", path, re.IGNORECASE)
-        if work:
-            return LinkIdentity("douyin", "work", canonical, work.group(1), "exact")
-        return LinkIdentity("douyin", "unknown", canonical, "", "probable")
+        if _host_is(host, "douyin.com"):
+            homepage = re.fullmatch(rf"/user/({_DOUYIN_ID})/?", path, re.IGNORECASE)
+            if homepage:
+                return LinkIdentity("douyin", "homepage", canonical, homepage[1], "exact")
+            return LinkIdentity("douyin", "unknown", canonical, "", "probable")
 
     if host == "xhslink.com" or host.endswith(".xhslink.com"):
         return LinkIdentity("xiaohongshu", "unknown", canonical, "", "probable")
@@ -122,6 +127,8 @@ def detect_link(text: str) -> LinkIdentity:
     unsupported: LinkIdentity | None = None
     for candidate in candidates:
         identity = _parse_candidate(candidate)
+        if identity.reason_code == "ambiguous_link":
+            return identity
         if identity.platform == "unknown":
             unsupported = unsupported or identity
             continue

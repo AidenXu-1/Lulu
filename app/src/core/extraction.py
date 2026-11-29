@@ -1,5 +1,6 @@
 """V24 output acquisition using the existing download, cover and transcription services."""
 from dataclasses import asdict, replace
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -67,7 +68,7 @@ def download_video(source, directory, progress, meta, cancelled):
         link_media_mode='video', is_cancelled=cancelled, _download=_video_download)
 
 
-def publish_asset(path, destination):
+def publish_asset(path, destination, *, checksum=None):
     """Publish without replacing any existing user file, including under a race."""
     source = Path(path)
     if not source.is_file() or source.is_symlink() or source.stat().st_size <= 0:
@@ -78,7 +79,12 @@ def publish_asset(path, destination):
     staged = Path(temporary)
     try:
         with os.fdopen(fd, 'wb') as out, source.open('rb') as incoming:
-            shutil.copyfileobj(incoming, out)
+            if checksum is None:
+                shutil.copyfileobj(incoming, out)
+            else:
+                for block in iter(lambda: incoming.read(1024 * 1024), b''):
+                    out.write(block)
+                    checksum.update(block)
             out.flush(); os.fsync(out.fileno())
         count = 0
         while True:
@@ -139,6 +145,11 @@ def acquire_source(source, *, execution_policy, engine_name, enable_link_downloa
     def asset(key, state, path=None):
         if asset_changed is not None:
             asset_changed(key, state, path)
+    def save_asset(key, source_path):
+        checksum = hashlib.sha256()
+        assets[key] = publish_asset(source_path, policy.media_directory, checksum=checksum)
+        meta.setdefault('extraction_asset_sha256', {})[key] = checksum.hexdigest()
+        asset(key, 'ready', assets[key])
     def checkpoint():
         if result_checkpoint is not None and transcript is not None:
             result_checkpoint(replace(transcript, source=source,
@@ -243,8 +254,7 @@ def acquire_source(source, *, execution_policy, engine_name, enable_link_downloa
                 else:
                     try:
                         local = Path(cover_workflow.root) / receipt.relative_path
-                        assets['cover'] = publish_asset(local, policy.media_directory)
-                        asset('cover', 'ready', assets['cover'])
+                        save_asset('cover', local)
                         meta = TranscriptCover(platform=cover.platform, work_id=cover.work_id,
                             url=cover.url, status='downloaded', local_path=receipt.relative_path,
                             variants=cover.variants).merge_meta(meta)
@@ -254,8 +264,7 @@ def acquire_source(source, *, execution_policy, engine_name, enable_link_downloa
         if media is not None:
             stage('result'); report('保存视频')
             try:
-                assets['video'] = publish_asset(media, policy.media_directory)
-                asset('video', 'ready', assets['video'])
+                save_asset('video', media)
             except OSError: failures.append('视频无法保存到所选目录')
             checkpoint()
         check()

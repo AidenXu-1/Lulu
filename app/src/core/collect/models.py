@@ -240,6 +240,16 @@ class CollectedItem:
         return getattr(self, name) if self.field_state(name) == "known" else None
 
     @property
+    def interaction_stats(self) -> dict[str, int]:
+        """按文稿使用的名称提供已取得的四项互动数，含真实的零。"""
+        counts = {}
+        for field in ("like", "collect", "comment", "share"):
+            value = self.known_numeric(field)
+            if type(value) is int and 0 <= value <= 2**53 - 1:
+                counts["favorite" if field == "collect" else field] = value
+        return counts
+
+    @property
     def publish_date(self) -> str:
         """发布日期 YYYY-MM-DD(北京时间);无有效时间返回空串。"""
         if not self.create_time:
@@ -294,6 +304,12 @@ def from_aweme(aweme: dict) -> CollectedItem:
         title=str(aweme.get("desc") or ""),
         create_time=_int(aweme.get("create_time")),
         duration_ms=_int(video.get("duration")),
+        extra_stats={
+            f"{FIELD_STATE_PREFIX}{field}": "unknown"
+            for field, key in (("like", "digg_count"), ("collect", "collect_count"),
+                               ("comment", "comment_count"), ("share", "share_count"))
+            if not str(stats.get(key, "")).isascii() or not str(stats.get(key, "")).isdigit()
+        },
         like=_int(stats.get("digg_count")),
         collect=_int(stats.get("collect_count")),
         comment=_int(stats.get("comment_count")),

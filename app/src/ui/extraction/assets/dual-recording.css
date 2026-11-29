@@ -1,0 +1,48 @@
+.recorder.dual-recorder {
+  container-type:inline-size;display:block;align-self:stretch;position:relative;isolation:isolate;
+  min-width:0;min-height:0;padding:12px clamp(13px,1.7vw,24px) 16px;border:1px solid #bdd1d7;border-radius:17px;
+  background:#e6eff1;color:#233f4b;box-shadow:inset 0 1px 0 #ffffffb0,0 3px 10px #26434d09;
+  font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;
+}
+.recorder.dual-recorder::before {content:'';position:absolute;inset:0;z-index:-1;pointer-events:none;background:url('cotton-stock-v24.svg') repeat center/360px;opacity:.19;border-radius:inherit}
+.recorder.dual-recorder::after {display:none}
+.dual-recorder [hidden]{display:none!important}
+.dual-recorder button {font:inherit;color:inherit;cursor:pointer;border:0;background:transparent;margin:0}
+.dual-recorder button:disabled{cursor:default}
+.dual-recorder button:focus-visible{outline:2px solid #246e89;outline-offset:2px}
+.d-bar,.d-head,.d-time{display:flex;align-items:center}
+.d-bar{min-height:32px;gap:9px;margin-bottom:9px}
+.dual-recorder .d-bar h3{font:650 17px/1.2 -apple-system,'PingFang SC',sans-serif;color:#233f4b;margin:0 auto 0 0}
+.d-bar button,.d-confirm button{padding:4px 7px;border-radius:6px;color:#506b76;font-size:12px}
+.d-bar button:hover,.d-confirm button:hover{background:#d6e5e8}
+.d-folder{width:33px;height:30px;display:grid;place-items:center}
+.d-folder svg{width:19px;height:19px}
+.d-tracks{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+.d-tracks{border:1px solid #c8dadd;border-radius:11px;background:#f3f8f8a1}
+.d-track{min-width:0;padding:10px clamp(8px,2cqi,15px) 9px}
+.d-track+.d-track{border-left:1px solid #c8dadd}
+.d-head{gap:6px}
+.d-head b{font-size:15px;font-weight:600;white-space:nowrap}
+.d-gauge{flex:none;width:31px;height:31px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.d-ring,.d-level{stroke-width:2.25}
+.d-ring{stroke:#c5d8db}.d-level{stroke:#287568}
+.d-slash,.d-track[data-on=false] :is(.d-ring,.d-level){display:none}
+.d-track[data-on=false] .d-slash{display:block}.d-track[data-on=false] .d-head{color:#617781}
+.d-slash path:first-child{stroke:#edf4f5;stroke-width:4}
+.dual-recorder .d-switch{flex:none;margin-left:auto;display:grid;place-items:center;width:36px;height:32px;padding:0;border-radius:6px}
+.d-switch i{position:relative;width:30px;height:18px;background:#a4b5bb;border-radius:20px}
+.d-switch i:after{content:'';position:absolute;left:2px;top:2px;width:14px;height:14px;border-radius:50%;background:white;box-shadow:0 1px 2px #13374534;transition:transform 110ms ease-out}
+.d-switch[aria-checked=true] i{background:#2d6477}.d-switch[aria-checked=true] i:after{transform:translateX(12px)}
+.d-track canvas{display:block;width:100%;height:38px;margin-top:5px}
+.d-bottom{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;justify-items:center;gap:clamp(6px,3cqi,22px);max-width:620px;margin:14px auto 0}
+.d-time{flex-direction:column;gap:3px}.d-time time{font-size:clamp(19px,3.6cqi,26px);font-variant-numeric:tabular-nums;font-weight:515;letter-spacing:-.035em;line-height:1;color:#233f4b}
+.d-time span{font-size:12px;color:#506b76;white-space:nowrap}
+.d-bottom button{min-width:min(104px,100%);display:flex;gap:5px;align-items:center;justify-content:center;min-height:34px;padding:5px 12px;border-radius:7px;font-size:13px;font-weight:550;white-space:nowrap}
+.d-bottom svg{width:14px;height:14px;fill:currentColor;stroke:none}
+.d-bottom .d-primary{color:white;background:#2b5668}.d-bottom .d-stop{color:#315361;background:#eff5f5;border:1px solid #b8ced4}
+.d-bottom .d-primary:enabled:hover{background:#214858}.d-bottom .d-stop:enabled:hover{background:#f8fbfb}
+.d-bottom button:disabled{opacity:.55}
+.d-confirm{position:absolute;z-index:2;inset:8px 8px auto auto;padding:8px 10px;border:1px solid #c0d1d6;border-radius:9px;background:#fbfcfb;font-size:13px}
+@container(max-width:450px){.d-track{padding:8px}.d-head{gap:3px}.d-head b{font-size:13px}.d-gauge{width:25px;height:25px}.dual-recorder .d-switch{width:30px}.d-bottom button{padding-inline:8px}}
+@container(max-width:395px){.d-bottom button{min-width:min(76px,100%);padding-inline:5px}.d-bottom svg{display:none}}
+@media(prefers-reduced-motion:reduce){.d-switch i:after{transition:none}}

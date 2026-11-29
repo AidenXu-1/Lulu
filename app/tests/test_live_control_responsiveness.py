@@ -352,14 +352,23 @@ class ControlResponsivenessTests(unittest.TestCase):
                     commits.append(host['id'])
                 with patch.object(self.service, 'disk_free', disk), patch.object(self.service, '_commit_begin', commit):
                     try:
-                        for hid in hosts:
-                            self.service._submit_check(hid, self.controller.session)
+                        self.service._submit_check(hosts[0], self.controller.session)
                         self.until(entered.is_set)
-                        self.until(lambda: len(self.service.checks) == 2)
-                        self.assertEqual(len(self.service.prepare_reads), 1)
-                        if cancel_one:
-                            self.controller.call('pause', host_id=hosts[0])
-                            self.until(lambda: hosts[0] not in self.service.checks)
+                        shared = next(iter(self.service.prepare_reads.values()))['done']
+                        wait = shared.wait
+                        waiting = set()
+                        def observe_wait(timeout=None):
+                            waiting.add(threading.get_ident())
+                            return wait(timeout)
+                        # A submitted check may still be fetching the room. Release the
+                        # disk read only once both rooms are actually waiting for it.
+                        with patch.object(shared, 'wait', observe_wait):
+                            self.service._submit_check(hosts[1], self.controller.session)
+                            self.until(lambda: len(waiting) == 2)
+                            self.assertEqual(len(self.service.prepare_reads), 1)
+                            if cancel_one:
+                                self.controller.call('pause', host_id=hosts[0])
+                                self.until(lambda: hosts[0] not in self.service.checks)
                     finally:
                         release.set()
                     self.until(lambda: not self.service.checks and not self.service.prepare_reads)

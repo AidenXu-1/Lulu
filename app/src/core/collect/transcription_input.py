@@ -30,8 +30,7 @@ def download_collected_input(stable_key, work_dir: Path, progress, meta: dict, *
         facts={"work_id":item.work_id,"create_time":item.create_time,"duration_ms":item.duration_ms},
         fallback_work_id=item.work_id)
     meta.update(title=item.title, uploader=item.author_name,
-        author={"name": item.author_name},
-        stats={"like":item.like,"favorite":item.collect,"share":item.share,"comment":item.comment})
+        author={"name": item.author_name}, stats=item.interaction_stats)
     meta.update(TranscriptCover(platform="douyin", work_id=item.work_id,
         url=item.cover_url, variants=item.cover_variants,
         status="url_only" if item.cover_url else "not_requested").merge_meta(meta))

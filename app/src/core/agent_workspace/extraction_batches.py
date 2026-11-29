@@ -8,6 +8,11 @@ from dataclasses import asdict
 from pathlib import Path
 import threading
 import time
+import stat
+import hashlib
+import json
+import os
+from functools import lru_cache
 
 from .. import library
 from ..models import Transcript, Segment
@@ -19,14 +24,57 @@ from .store import encode, identity
 OUTPUTS = ('text', 'video', 'cover')
 SETTLED = frozenset({'succeeded', 'duplicate', 'skipped'})
 ACTIVE = frozenset({'queued', 'running', 'settling'})
+RECORD_ERRORS = (ValueError, OSError, KeyError, TypeError, IndexError, AttributeError, RecursionError)
+
+
+class UsageHistoryUnavailable(ValueError):
+    """A configured account budget needs the unreadable usage record."""
+
+
+def _cloud_receipts(item):
+    for attempt in item.get('attempts', ()):
+        if attempt.get('cloud_attempt'):
+            yield attempt['cloud_attempt']
+    yield from item.get('cloud_attempt_history', ())
+    if item.get('cloud_attempt'):
+        yield item['cloud_attempt']
+
+
+def media_file_identity(value):
+    if type(value) is not str or not value:
+        return None
+    try:
+        path = Path(value)
+        if path.is_absolute() and '..' not in path.parts and not any(p.is_symlink() for p in [path, *path.parents]):
+            info = path.stat()
+            if stat.S_ISREG(info.st_mode) and info.st_size > 0:
+                return [info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_dev]
+    except OSError:
+        pass
+    return None
+
+
+@lru_cache(maxsize=256)
+def _file_checksum(path, identity):
+    # Metadata is part of the cache key. This avoids rereading the same
+    # unavailable/replaced candidate every time the queue refreshes.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        def matches():
+            info = os.fstat(fd)
+            fields = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_dev)
+            return stat.S_ISREG(info.st_mode) and fields == identity
+        if not matches():
+            raise OSError('素材已变化')
+        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if not matches():
+            raise OSError('素材已变化')
+        return digest
 
 
 def read_item_file(path, expected_sha256):
     """Private JSONL admission avoids making IPC byte limits a work-count cap."""
-    import hashlib
     import json
-    import os
-    import stat
     from .operations import actual_file
     if (type(expected_sha256) is not str or len(expected_sha256)!=64
             or any(c not in '0123456789abcdef' for c in expected_sha256)):
@@ -67,6 +115,33 @@ def selected_outputs(value):
     return [k for k in OUTPUTS if k in value]
 
 
+def interaction_counts(stats):
+    """Return only known public interaction counts, including an observed zero."""
+    counts = {}
+    if isinstance(stats, dict):
+        for name, aliases in {
+            'like': ('like', 'likes', 'digg_count', 'like_count'),
+            'favorite': ('favorite', 'collect', 'collect_count', 'favorite_count'),
+            'comment': ('comment', 'comments', 'comment_count'),
+            'share': ('share', 'shares', 'share_count', 'repost_count'),
+        }.items():
+            for alias in aliases:
+                value = stats.get(alias)
+                if type(value) is int and 0 <= value <= 2**53 - 1:
+                    counts[name] = value
+                    break
+    return counts
+
+
+def _saved_transcript(path):
+    from ..updater.secure_io import read_nofollow
+    saved = json.loads(read_nofollow(path, mode=0o600, maximum=32*1024*1024))
+    raw = saved['transcript']
+    if documents.digest(encode(raw)) != saved['sha256']:
+        raise ValueError('已有结果校验失败，未重新提取')
+    return raw
+
+
 def item_version(item):
     # Progress text changes frequently; it does not invalidate an unrelated click.
     return documents.digest(encode({k: item.get(k) for k in
@@ -102,7 +177,7 @@ class ExtractionBatchMixin:
         clean, selections = [], []
         for row in items:
             if type(row) is not dict or set(row) - {
-                    'source', 'title', 'stable_key', 'outputs', 'prefer_subtitles', 'media_directory', 'new_text'}:
+                    'source', 'title', 'stable_key', 'outputs', 'prefer_subtitles', 'media_directory', 'new_text', 'expected_source_sha256'}:
                 raise ValueError('作品参数无效')
             clean.append({k: row[k] for k in ('source', 'title', 'stable_key') if k in row})
             outputs = selected_outputs(row.get('outputs', ['text']))
@@ -116,6 +191,12 @@ class ExtractionBatchMixin:
                 raise ValueError('素材保存位置必须是完整路径')
             selections.append(dict(outputs=outputs, prefer_subtitles=subtitles, media_directory=directory,
                                    new_text=row.get('new_text', False)))
+            if 'expected_source_sha256' in row:
+                digest = row['expected_source_sha256']
+                if (not row.get('new_text') or type(digest) is not str or len(digest) != 64
+                        or any(c not in '0123456789abcdef' for c in digest)):
+                    raise ValueError('原文件识别信息无效')
+                selections[-1]['expected_source_sha256'] = digest
         intent = dict(items=items, engine=engine, folder_id=folder_id, name=name,
                       group=group, media_directory=media_directory, skipped=skipped or [])
         fingerprint = documents.digest(encode(intent))
@@ -126,11 +207,10 @@ class ExtractionBatchMixin:
                 if batch.get('workspace', {}).get('staging_digest') != fingerprint:
                     raise library.RevisionConflict('同一任务编号已有其他选择，原任务保留')
                 return self.show(batch['batch_id'], limit=50)
-            options = dict(version=1, name=name or (clean[0].get('title') or '提取任务'),
-                           group=group, staging_digest=fingerprint, skipped=skipped or [],
-                           created_at=time.time(), selections=selections)
-            return self.prepare(request_id, clean, engine, folder_id,
-                                extraction_options=options)
+        options = dict(version=1, name=name or (clean[0].get('title') or '提取任务'),
+                       group=group, staging_digest=fingerprint, skipped=skipped or [],
+                       created_at=time.time(), selections=selections)
+        return self.prepare(request_id, clean, engine, folder_id, extraction_options=options)
 
     @staticmethod
     def _check_media_directory(directory):
@@ -155,84 +235,148 @@ class ExtractionBatchMixin:
         for path in self._batch_paths():
             if path.name.endswith(('.result.json', '.state.json', '.extract-result.json')):
                 continue
-            prior = self._extraction_live(path.stem)
-            if not prior.get('workspace'):
+            try:
+                prior = self._extraction_live(path.stem)
+                if prior.get('workspace'):
+                    for row in prior['items']:
+                        if not row.get('hidden') and row['state'] not in SETTLED | {'cancelled'}:
+                            key = (row['source'], (row.get('local_source') or {}).get('sha256'))
+                            unfinished.setdefault(key, (prior['batch_id'], row['index']))
+            except RECORD_ERRORS:
+                # Poll reports this record separately. Never operate on it.
                 continue
-            for row in prior['items']:
-                if not row.get('hidden') and row['state'] not in SETTLED | {'cancelled'}:
-                    unfinished.setdefault(row['source'], (prior['batch_id'], row['index']))
         for item, selection in zip(plan['items'], options['selections']):
+            expected = selection.pop('expected_source_sha256', None)
+            if expected and (item.get('local_source') or {}).get('sha256') != expected:
+                raise ValueError('原文件已被替换。要转录新的内容，请重新导入文件')
             if item.get('local_source') and any(k != 'text' for k in selection['outputs']):
                 raise ValueError('本地文件只支持提取文案')
             assets = {k: dict(state='missing') for k in OUTPUTS}
+            if not item.get('local_source'):
+                item['interaction_stats'] = {}
             # A filename can now contain different audio. Only link results are
             # reused; local inputs retain their frozen file fingerprint.
             document = (known_documents.get(item['source']) if not item.get('local_source')
                         and not selection.get('new_text') else None)
             if document:
                 tr = library.load(document['id'])
-                if tr.text.strip():
+                if tr and tr.text.strip():
+                    item['interaction_stats'] = interaction_counts((tr.meta or {}).get('stats'))
                     assets['text'] = dict(state='ready', document_id=document['id'])
-                for key, value in (tr.meta or {}).get('extraction_assets', {}).items():
-                    if key in {'video', 'cover'} and self._usable_asset(value):
-                        assets[key] = dict(state='ready', path=value)
+                for key, value in ((tr.meta if tr else {}) or {}).get('extraction_assets', {}).items():
+                    if key in {'video', 'cover'}:
+                        candidate = dict(state='ready', path=value,
+                            file_identity=(tr.meta.get('extraction_asset_identities') or {}).get(key),
+                            sha256=(tr.meta.get('extraction_asset_sha256') or {}).get(key))
+                        if self._check_saved_file(candidate, False)[0]:
+                            assets[key] = candidate
             # prepare() already validated all work IDs against this snapshot.
             # Reuse it for media; reading the whole repository per work makes
             # preparing a collected batch quadratic in the number of works.
             collected = collected_by_key.get(item['stable_key'])
             if collected:
+                item['interaction_stats'] = {**collected.interaction_stats, **item.get('interaction_stats', {})}
                 for key, value in [('video', collected.media_local_path),
                                    ('cover', collected.cover_local_path)]:
-                    if self._usable_asset(value):
-                        assets[key] = dict(state='ready', path=value)
+                    file_identity = media_file_identity(value)
+                    if file_identity:
+                        assets[key] = dict(state='ready', path=value, file_identity=file_identity)
             item.update(selection=selection, assets=assets, hidden=False, auto_paused=False,
                         attempt_id=None, attempts=[], attempt_selection=None,
                         document_id=assets['text'].get('document_id'))
             if item['state'] != 'duplicate':
                 item['state'] = ('succeeded' if selection['outputs'] and not self._missing_outputs(item) else 'draft')
-                prior = unfinished.get(item['source'])
+                prior = unfinished.get((item['source'], (item.get('local_source') or {}).get('sha256')))
                 if prior and not selection.get('new_text') and self._missing_outputs(item):
                     item.update(state='duplicate', existing_task=dict(batch_id=prior[0], index=prior[1]),
                                 message='此作品已有未结束任务，请查看原任务，避免重复处理')
 
     @staticmethod
     def _usable_asset(value):
-        if type(value) is not str or not value:
-            return False
+        return media_file_identity(value) is not None
+
+    def _check_saved_file(self, asset, missing, *, just_produced=False):
+        current = media_file_identity(asset.get('path'))
+        if not current:
+            return False, False
+        previous = asset.get('file_identity')
+        expected = asset.get('sha256')
+        if current == previous and (expected or not just_produced):
+            return True, False
+        # Old tasks have no original checksum. Listing them must never read
+        # the entire video or declare an unverified replacement the original.
+        same = bool(previous) and previous[:3] == current[:3]
+        if not expected and not (same or previous is None and not missing):
+            return False, False
+        if not expected and not just_produced:
+            asset['file_identity'] = current
+            return True, True
+        if expected and previous and current[1] != previous[1]:
+            return False, False
         try:
-            path = Path(value)
-            return (path.is_absolute() and '..' not in path.parts
-                    and not any(p.is_symlink() for p in [path, *path.parents]) and path.is_file()
-                    and path.stat().st_size > 0)
+            checksum = _file_checksum(asset['path'], tuple(current))
         except OSError:
-            return False
+            return False, False
+        if expected and checksum != expected:
+            return False, False
+        asset.update(file_identity=current, sha256=checksum)
+        return True, True
 
     @staticmethod
     def _missing_outputs(item):
         return [k for k in item['selection']['outputs']
                 if item['assets'][k]['state'] not in {'ready', 'unknown'}]
 
+    @staticmethod
+    def _attempt_outputs(item, action):
+        if action in {'resume', 'resume_selected'}:
+            frozen = item.get('attempt_selection') or item['selection']
+            return [k for k in frozen['outputs'] if item['assets'][k]['state'] not in {'ready', 'unknown'}]
+        if action == 'retry_unknown':
+            return [k for k in OUTPUTS if item['assets'][k]['state'] == 'unknown']
+        if action == 'reextract':
+            outputs = item['selection']['outputs']
+            # With a transcript selected, reuse existing media. A media-only
+            # request explicitly asks for another copy of the chosen files.
+            return [k for k in outputs if 'text' not in outputs or k == 'text'
+                    or item['assets'][k]['state'] != 'ready']
+        return ExtractionBatchMixin._missing_outputs(item)
+
     def _reconcile_missing_assets(self, batch):
         changed = False
+        metadata_changed = False
         for item in batch['items']:
             for key in OUTPUTS:
                 asset = item['assets'][key]
-                if asset['state'] != 'ready':
+                missing = asset['state'] == 'failed' and asset.get('unavailable')
+                if asset['state'] != 'ready' and not missing:
                     continue
                 if key == 'text':
                     # Inspect the active record without loading/migrating text or
                     # restoring anything the user deliberately removed.
-                    eid = asset.get('document_id') or item.get('document_id')
+                    eid = asset.get('document_id') or asset.get('missing_document_id') or item.get('document_id')
                     try:
                         available = bool(eid and library._load_raw(eid))
                     except (OSError, ValueError, TypeError):
                         available = False
                 else:
-                    available = self._usable_asset(asset.get('path'))
-                if not available:
-                    asset.update(state='failed', error=('文稿已移出或删除，可补充提取' if key == 'text'
-                                                       else '素材已移动或删除，可补充提取'))
+                    available, learned = self._check_saved_file(asset, missing)
+                    metadata_changed |= learned
+                if available and missing:
+                    asset.update(state='ready')
+                    asset.pop('unavailable', None)
+                    asset.pop('error', None)
                     if key == 'text':
+                        item['document_id'] = asset['document_id'] = asset.pop('missing_document_id')
+                    if (item['state'] == 'failed' and item['selection']['outputs'] and
+                            all(item['assets'][k]['state'] == 'ready' for k in item['selection']['outputs'])):
+                        item.update(state='succeeded', error=None, message='本次所选内容已保存')
+                    changed = True
+                elif not available and not missing:
+                    asset.update(state='failed', error=('文稿已移出或删除，可补充提取' if key == 'text'
+                                                       else '素材已移动或删除，可补充提取'), unavailable=True)
+                    if key == 'text':
+                        asset['missing_document_id'] = eid
                         asset.pop('document_id', None)
                         item['document_id'] = None
                     if key in item['selection']['outputs'] and item['state'] == 'succeeded':
@@ -240,22 +384,22 @@ class ExtractionBatchMixin:
                     if key in item['selection']['outputs']:
                         item['message'] = '部分内容已移出或删除，可补充提取'
                     changed = True
-        return changed
+        return changed, metadata_changed
 
-    def _extraction_live(self, bid):
+    def _extraction_live(self, bid, stored=None):
         batch = self._active_extractions.get(bid)
         if batch is not None:
             return batch
-        batch = self._read(bid)
-        changed = self._reconcile_missing_assets(batch) if batch.get('workspace') else False
+        batch = stored if stored is not None else self._read(bid)
+        changed, metadata_changed = self._reconcile_missing_assets(batch) if batch.get('workspace') else (False, False)
         interrupted = False
         if batch.get('workspace') and bid not in self.workers:
             for item in batch['items']:
                 if item['state'] not in ACTIVE and not (item['state']=='interrupted' and any(
-                        a['state'] in {'pending','running'} for a in item['assets'].values())):
+                        a['state'] in {'pending','running','pending_save'} for a in item['assets'].values())):
                     continue
                 for key, asset in item['assets'].items():
-                    if asset['state'] in {'pending', 'running'}:
+                    if asset['state'] in {'pending', 'running', 'pending_save'}:
                         asset['state'] = ('unknown' if key == 'text' and
                             item.get('cloud_attempt', {}).get('state') in {'sending', 'received', 'unknown'} else 'failed')
                 item.update(state='recovery_required' if self._pending_extraction_result(bid, item)
@@ -267,6 +411,13 @@ class ExtractionBatchMixin:
                               'succeeded' if all(i['state'] in SETTLED for i in batch['items']) else
                               'paused' if any(i['state'] == 'paused' for i in batch['items']) else 'partial')
             self._save(batch)
+        elif metadata_changed:
+            # Reading a healthy old task must work on a full/read-only disk.
+            # Recovery and task state changes above still require a durable save.
+            try:
+                self._save(batch)
+            except OSError:
+                pass
         return batch
 
     def _pending_extraction_result(self, bid, item):
@@ -338,7 +489,7 @@ class ExtractionBatchMixin:
                 if 'prefer_subtitles' in change:
                     if type(change['prefer_subtitles']) is not bool:
                         raise ValueError('优先字幕必须为布尔值')
-                    if item['assets']['text']['state'] == 'unknown':
+                    if item['assets']['text']['state'] == 'unknown' and change['prefer_subtitles'] != selection['prefer_subtitles']:
                         raise ValueError('文案结果待核对，已发送请求的字幕策略保持不变')
                     selection['prefer_subtitles'] = change['prefer_subtitles']
                 if 'media_directory' in change:
@@ -349,12 +500,29 @@ class ExtractionBatchMixin:
                 updates.append((item, selection))
             if engine is not None:
                 from ..engines.providers import PRESETS
+                single = not batch['workspace'].get('group') and len(batch['items']) == 1
                 if (engine not in PRESETS or PRESETS[engine].retired
-                        or any(i.get('attempt_id') for i in batch['items'])
+                        or any((i.get('attempt_id') and not single) or i.get('hidden')
+                               or i['state'] in ACTIVE | {'duplicate','paused','recovery_required'}
+                               or self._pending_extraction_result(batch_id, i) for i in batch['items'])
                         or batch_id in self.workers):
                     raise ValueError('本批已开始或模型不可用，不能修改本次模型')
+                for row in batch['items']:
+                    if (single and batch['engine'] != engine and (row.get('document_id') or row.get('attempt_id'))
+                            and 'text' in row['selection']['outputs']):
+                        row['selection']['prefer_subtitles'] = False
+                    if row.get('attempt_selection'):
+                        row['attempt_selection'].setdefault('engine', batch['engine'])
+                    for attempt in [*row.get('attempts', []), row]:
+                        receipt = attempt.get('cloud_attempt')
+                        if receipt:
+                            receipt.setdefault('provider', batch['engine'])
                 batch['engine'] = engine
                 batch['plan']['engine'] = engine
+                network = engine in cloud_ids() or any(not i.get('local_source') for i in batch['items'])
+                batch['network'] = batch['plan']['network'] = network
+                if engine in cloud_ids():
+                    batch['cloud_tracking_version'] = batch['plan']['cloud_tracking_version'] = 1
                 batch['plan_hash'] = documents.digest(encode(batch['plan']))
             for item, selection in updates:
                 item['selection'] = selection
@@ -373,7 +541,7 @@ class ExtractionBatchMixin:
                            network_consent=False, cloud_upload_consent=False,
                            retry_unknown_confirmed=False, excluded_indices=None, dismissal_id=None,
                            expected_visibility=None):
-        if action not in {'start', 'pause', 'resume', 'resume_selected', 'cancel', 'retry', 'check', 'retry_unknown', 'dismiss', 'restore'}:
+        if action not in {'start', 'reextract', 'pause', 'resume', 'resume_selected', 'cancel', 'retry', 'check', 'retry_unknown', 'dismiss', 'restore'}:
             raise ValueError('任务操作无效')
         if any(type(v) is not bool for v in
                (network_consent, cloud_upload_consent, retry_unknown_confirmed)):
@@ -421,6 +589,13 @@ class ExtractionBatchMixin:
                     raise library.RevisionConflict('所选作品已变化，请刷新后重试')
             if action in {'retry_unknown', 'restore', 'check'} and item_indices is None and not dismissal_id:
                 raise ValueError('此操作必须明确指定作品，不能隐式扩大到整批')
+            if action == 'reextract':
+                if (batch['workspace'].get('group') or len(batch['items']) != 1 or item_indices != [0]
+                        or not chosen[0]['selection']['outputs'] or chosen[0].get('hidden')
+                        or chosen[0]['state'] in ACTIVE | {'paused', 'duplicate', 'skipped', 'recovery_required'}
+                        or self._pending_extraction_result(batch_id, chosen[0])
+                        or any(a['state'] == 'unknown' for a in chosen[0]['assets'].values())):
+                    raise ValueError('这条任务暂时不能重新提取，请先核对当前状态')
             runnable, recoverable = [], []
             for item in chosen:
                 if action == 'restore':
@@ -431,7 +606,9 @@ class ExtractionBatchMixin:
                     raise ValueError('本条仍在处理中，请等待收尾后再核对或补保存')
                 if item['state'] in ACTIVE:
                     continue
-                if action in {'start', 'retry'}:
+                if action == 'reextract':
+                    runnable.append(item)
+                elif action in {'start', 'retry'}:
                     if self._pending_extraction_result(batch_id, item):
                         recoverable.append(item)
                     elif (item['state'] in {'draft', 'failed', 'cancelled', 'interrupted', 'succeeded','recovery_required'}
@@ -439,17 +616,19 @@ class ExtractionBatchMixin:
                         runnable.append(item)
                 elif action in {'resume','resume_selected'} and item['state'] == 'paused':
                     if ((action=='resume_selected' or item_indices is not None or item.get('auto_paused'))
-                            and self._missing_outputs(item)):
+                            and self._attempt_outputs(item, action)):
                         runnable.append(item)
                 elif action == 'retry_unknown' and any(a['state'] == 'unknown' for a in item['assets'].values()):
                     if not retry_unknown_confirmed:
                         raise ValueError('结果不明的请求可能已计费，请单独确认再次上传')
                     runnable.append(item)
+            if any(not item.get('local_source') for item in runnable):
+                from ...config import AppConfig
+                if AppConfig.load().enable_link_download is not True:
+                    raise ValueError('链接下载功能已关闭，请启用后重试或导入本地文件')
+            attempt_outputs = {i['index']: self._attempt_outputs(i, action) for i in runnable}
             for item in runnable:
-                outputs = (list((item.get('attempt_selection') or item['selection']).get('outputs', []))
-                           if action in {'resume','resume_selected'} else self._missing_outputs(item))
-                if action == 'retry_unknown':
-                    outputs = [k for k in OUTPUTS if item['assets'][k]['state'] == 'unknown']
+                outputs = attempt_outputs[item['index']]
                 if item.get('local_source') is None and not network_consent:
                     raise ValueError('请确认本次所选作品需要联网提取')
                 if ('text' in outputs and batch['engine'] in cloud_ids()
@@ -482,17 +661,26 @@ class ExtractionBatchMixin:
             for item in recoverable:
                 item.update(state='queued',recover_only=True)
             for item in runnable:
+                outputs = attempt_outputs[item['index']]
                 if action not in {'resume','resume_selected'} or not item.get('attempt_id'):
                     if item.get('attempt_id'):
                         item['attempts'].append(dict(id=item['attempt_id'], selection=item.get('attempt_selection'),
                                                      cloud_attempt=item.get('cloud_attempt'), assets=deepcopy(item['assets'])))
                     item['attempt_id'] = documents.digest(encode([request_id, item['index']]))[:32]
-                    outputs = ([k for k in OUTPUTS if item['assets'][k]['state'] == 'unknown']
-                               if action == 'retry_unknown' else self._missing_outputs(item))
-                    item['attempt_selection'] = {**deepcopy(item['selection']), 'outputs': outputs}
+                    item['attempt_selection'] = {**deepcopy(item['selection']), 'outputs': outputs,
+                                                 'engine': batch['engine']}
+                    if item.get('document_id') and 'text' in outputs:
+                        item['attempt_selection']['prefer_subtitles'] = False
+                    for key in outputs:
+                        if key != 'text' and item['assets'][key]['state'] == 'ready':
+                            item.setdefault('previous_media', {})[key] = deepcopy(item['assets'][key])
                     item.pop('cloud_attempt', None)
                     for key in outputs:
                         item['assets'][key] = dict(state='pending')
+                else:
+                    # Keep the original attempt, limited to what this resume actually authorized.
+                    item['attempt_selection'] = {**(item.get('attempt_selection') or item['selection']),
+                                                 'outputs': outputs}
                 item.update(state='queued', auto_paused=False, error=None, progress=0)
                 item.pop('activity', None)
             self._save(batch)
@@ -513,6 +701,44 @@ class ExtractionBatchMixin:
         if path.is_symlink():
             raise ValueError('已有结果位置不安全，未覆盖或重新提取')
         return path
+
+    def result_stats(self, batch_id, index):
+        """Read older saved results on demand, including media-only tasks."""
+        with self.lock:
+            self._same_library()
+            batch = self._read(batch_id)
+            items = batch['items']
+            if not batch.get('workspace') or type(index) is not int or not 0 <= index < len(items):
+                raise ValueError('未找到该提取任务')
+            item = items[index]
+            if item.get('local_source') or item.get('hidden'):
+                return {}
+            if 'interaction_stats' in item:
+                return interaction_counts(item['interaction_stats'])
+            asset = item['assets']['text']
+            document_id = asset.get('document_id') if asset['state'] == 'ready' else None
+            attempts = ([item['attempt_id']] if item.get('attempt_id') else [])
+            attempts.extend(a['id'] for a in reversed(item.get('attempts', [])) if a.get('id'))
+            stable_key = item.get('stable_key')
+
+        counts = {}
+        if document_id:
+            document = library._load_raw(document_id)
+            if document:
+                counts = interaction_counts((document.get('meta') or {}).get('stats'))
+        for attempt in attempts:
+            if len(counts) == 4:
+                break
+            path = self._extraction_result_path(batch_id, dict(index=index, attempt_id=identity(attempt)))
+            if path.is_file():
+                raw = _saved_transcript(path)
+                counts = {**interaction_counts((raw.get('meta') or {}).get('stats')), **counts}
+        if stable_key and len(counts) < 4:
+            from ..collect.repository import CollectionRepository
+            work = next((w for w in CollectionRepository().load().items if w.stable_key == stable_key), None)
+            if work:
+                counts = {**work.interaction_stats, **counts}
+        return counts
 
     def _start_extraction(self, batch):
         bid = batch['batch_id']
@@ -552,12 +778,17 @@ class ExtractionBatchMixin:
                         try:
                             engine = self._prepare_cloud_engine(batch['engine'])
                             self._seed_extraction_usage(engine, batch['engine'])
-                        except Exception:
+                        except Exception as exc:
+                            if engine is not None:
+                                engine.close()
+                                engine = None
                             failed_configuration = True
+                            message = (str(exc) if isinstance(exc, UsageHistoryUnavailable) else
+                                       '云端转录配置未能读取，本次尚未上传；请在模型设置核对后重试')
                             with self.lock:
                                 for item in eligible:
                                     if 'text' in (item.get('attempt_selection') or {}).get('outputs', []):
-                                        item.update(state='interrupted', message='云端转录配置未能读取，本次尚未上传；请在模型设置核对后重试')
+                                        item.update(state='interrupted', message=message)
                                         self._save(batch, item)
                             eligible = [i for i in eligible if i['state'] == 'queued']
                     with self.lock:
@@ -612,21 +843,23 @@ class ExtractionBatchMixin:
             for path in self._batch_paths():
                 if path.name.endswith(('.result.json','.state.json','.extract-result.json')):
                     continue
-                prior = self._read(path.stem)
-                if prior.get('engine') != provider:
-                    continue
-                for item in prior['items']:
-                    history = [a.get('cloud_attempt', {}) for a in item.get('attempts', [])]
-                    for attempt in [*history, *item.get('cloud_attempt_history', []), item.get('cloud_attempt', {})]:
-                        if attempt and attempt.get('model') == engine.model:
-                            attempts.append(attempt)
+                try:
+                    prior = self._read(path.stem)
+                    for item in prior['items']:
+                        for attempt in _cloud_receipts(item):
+                            if (attempt and attempt.get('provider', prior.get('engine')) == provider
+                                    and attempt.get('model') == engine.model):
+                                attempts.append(attempt)
+                except RECORD_ERRORS:
+                    if engine.gate.has_history_limit():
+                        raise UsageHistoryUnavailable('历史用量无法核对，已暂停受账号额度限制的上传') from None
         engine.gate.seed_audio(attempts)
 
     def _run_extraction_item(self, batch, item, cloud_engine):
-        import json
         from ..task import TaskExecutionPolicy
         from ..collect.preferences import MaterialPreferenceSnapshot
         from ..collect.cover import CoverLocalizationService
+        from ..engines.local_native import IncompleteTranscription
         from ..models_manager import app_data_dir
         from .. import extraction
         bid = batch['batch_id']
@@ -668,8 +901,17 @@ class ExtractionBatchMixin:
                     batch['engine'] in cloud_ids() and item['activity']['stage'] == 'text') else None)
         def observe(event, data):
             with self.lock:
+                if event == 'waiting' and batch['engine'] == 'custom_openai':
+                    # Pre-upgrade receipts cannot identify a custom endpoint. Their
+                    # deadlines apply to this work alone, without blocking other jobs.
+                    now = time.time()
+                    for receipt in _cloud_receipts(item):
+                        if (receipt and 'endpoint_id' not in receipt and receipt.get('state') == 'rejected'
+                                and receipt.get('kind') == 'rate_limited'
+                                and type(receipt.get('not_before')) in {int, float} and receipt['not_before'] > now):
+                            raise CloudFailure('rate_limited', retry_after=receipt['not_before'] - now)
                 if event == 'sending':
-                    item['cloud_attempt'] = dict(data, state='sending')
+                    item['cloud_attempt'] = dict(data, state='sending', provider=batch['engine'])
                 elif event in {'received', 'rejected'}:
                     item.setdefault('cloud_attempt', {}).update(data, state=event, finished_at=time.time())
                 self._save(batch, item)
@@ -678,21 +920,25 @@ class ExtractionBatchMixin:
                 if key not in requested or item['assets'][key]['state'] == 'ready':
                     return
                 item['assets'][key] = dict(state=state, **({'path':value} if value else {}))
+                if state == 'ready' and value:
+                    item['assets'][key]['file_identity'] = media_file_identity(value)
                 self._save(batch, item)
         def checkpoint(result):
             raw = asdict(result)
             library._write_atomic_text(path, encode(dict(transcript=raw,
                 sha256=documents.digest(encode(raw)), complete=False)))
         try:
-            if path.exists():
-                from ..updater.secure_io import read_nofollow
-                saved = json.loads(read_nofollow(path,mode=0o600,maximum=32*1024*1024))
-                if documents.digest(encode(saved['transcript'])) != saved['sha256']:
-                    raise ValueError('已有结果校验失败，未重新提取')
-                result = Transcript(**{**saved['transcript'], 'segments':[Segment(**s) for s in saved['transcript']['segments']]})
+            cached = path.exists()
+            if cached:
+                raw = _saved_transcript(path)
+                result = Transcript(**{**raw, 'segments':[Segment(**s) for s in raw['segments']]})
             elif item.pop('recover_only', False):
                 raise ValueError('本机暂无完整结果可补保存，未重新上传')
             else:
+                from ...config import AppConfig
+                allow_download = bool(item.get('local_source')) or AppConfig.load().enable_link_download is True
+                if not allow_download:
+                    raise ValueError('链接下载功能已关闭，请启用后重试或导入本地文件')
                 if item.get('local_source'):
                     from ..live_recording.media import fingerprint
                     from .operations import actual_file
@@ -709,6 +955,7 @@ class ExtractionBatchMixin:
                     result = self.runner({**item, 'requested_outputs': requested}, batch, progress, cancel.is_set)
                 else:
                     result = extraction.acquire_source(item['source'], execution_policy=policy,
+                        enable_link_download=allow_download,
                         engine_name=batch['engine'], progress=progress,
                         stage_changed=stage_changed, stage_progress=stage_progress,
                         is_cancelled=cancelled,
@@ -721,24 +968,57 @@ class ExtractionBatchMixin:
                 library._write_atomic_text(path, encode(dict(transcript=raw, sha256=documents.digest(encode(raw)), complete=True)))
             stage_changed('saving')
             progress('正在保存所选内容')
+            files = {}
+            result_meta = result.meta or {}
+            checksums = dict(result_meta.get('extraction_asset_sha256') or {})
+            identities = dict(result_meta.get('extraction_asset_identities') or {})
+            for key, value in result_meta.get('extraction_assets', {}).items():
+                if key not in requested or key not in {'video', 'cover'}:
+                    continue
+                receipt = item['assets'][key]
+                candidate = dict(state='ready', path=value, sha256=checksums.get(key))
+                if receipt.get('path') == value:
+                    candidate['file_identity'] = receipt.get('file_identity')
+                    candidate['sha256'] = candidate['sha256'] or receipt.get('sha256')
+                available, _ = self._check_saved_file(candidate, False, just_produced=not cached)
+                if not available:
+                    candidate.update(state='failed', unavailable=True, error='素材暂时无法核对，可补充提取')
+                else:
+                    identities[key] = candidate['file_identity']
+                    if candidate.get('sha256'):
+                        checksums[key] = candidate['sha256']
+                files[key] = candidate
+            if files:
+                result.meta = {**result_meta, 'extraction_asset_identities': identities,
+                               'extraction_asset_sha256': checksums}
             with self.lock, library._transaction():
                 self._same_library()
                 title = item.get('resolved_title') or item['title']
                 if not item.get('local_source'):
+                    # Older cards still resolve all attempts on demand, including supplements.
+                    if 'interaction_stats' in item:
+                        item['interaction_stats'].update(interaction_counts(result_meta.get('stats')))
                     for candidate in (result.title, (result.meta or {}).get('title')):
                         if isinstance(candidate, str) and candidate.strip():
                             title = candidate.strip()[:500]
                             item['resolved_title'] = title
                             break
-                for key, value in (result.meta or {}).get('extraction_assets', {}).items():
-                    if key in requested and key in {'video', 'cover'} and self._usable_asset(value):
-                        item['assets'][key] = dict(state='ready', path=value)
+                item['assets'].update(files)
                 if 'text' in requested and result.text.strip():
                     if result.engine != batch['engine'] and not str(result.engine).startswith('平台'):
                         raise ValueError('转录模型与本次选择不一致，未保存文稿')
                     eid = 'transcript_' + documents.digest(encode([bid,item['index'],item['attempt_id']]))
-                    library.save(result, title, batch['folder_id'], entry_id=eid)
-                    library.finish_transcript_document(eid, result, title)
+                    previous = item.get('document_id')
+                    # A result borrowed from a different card belongs to that card.
+                    owned = previous and (previous == item.get('owned_document_id') or any(
+                        previous == 'transcript_' + documents.digest(encode([bid, item['index'], a['id']]))
+                        for a in item.get('attempts', [])))
+                    if owned and library.replace_transcription(previous, result, eid):
+                        eid = previous
+                    else:
+                        library.save(result, title, batch['folder_id'], entry_id=eid)
+                        library.finish_transcript_document(eid, result, title)
+                    item['owned_document_id'] = eid
                     item['document_id'] = eid
                     item['assets']['text'] = dict(state='ready', document_id=eid)
                     if item.get('stable_key'):
@@ -749,6 +1029,9 @@ class ExtractionBatchMixin:
                             repository.compare_and_swap_fields(item['stable_key'],
                                 expected={'transcript_status':current.transcript_status},
                                 updates={'transcript_status':'completed'})
+                for key in files:
+                    if files[key]['state'] == 'ready':
+                        item.get('previous_media', {}).pop(key, None)
                 failure = (result.meta or {}).get('extraction_text_failure') or {}
                 if failure.get('kind') == 'account':
                     for waiting in batch['items']:
@@ -756,7 +1039,7 @@ class ExtractionBatchMixin:
                             waiting.update(state='interrupted', message='转录账号权限或额度不足，已停止后续发送；已有结果保留')
                             self._save(batch, waiting)
                 for key in requested:
-                    if item['assets'][key]['state'] != 'ready':
+                    if item['assets'][key]['state'] != 'ready' and not item['assets'][key].get('unavailable'):
                         uncertain = key == 'text' and (failure.get('kind') == 'unknown'
                             or item.get('cloud_attempt', {}).get('state') in {'sending', 'unknown'})
                         item['assets'][key] = dict(state='unknown' if uncertain else 'failed')
@@ -781,7 +1064,7 @@ class ExtractionBatchMixin:
                 item.update(state='recovery_required' if path.exists() or any(a['state']=='unknown' for a in item['assets'].values())
                             else 'cancelled' if cancel.is_set() else 'failed',
                             message='本项未完成，已有结果保留；请核对后显式继续',
-                            error=str(exc)[:1000] if isinstance(exc, (ValueError, InterruptedError)) else '提取未完成')
+                            error=str(exc)[:1000] if isinstance(exc, (ValueError, InterruptedError, IncompleteTranscription, CloudFailure)) else '提取未完成')
                 self._save(batch, item)
         finally:
             self._extraction_cancel_events.pop((bid, item['index']), None)
@@ -791,16 +1074,23 @@ class ExtractionBatchMixin:
         # The submitted title stays in the frozen plan; discovered metadata is display state.
         item['title'] = item.pop('resolved_title', None) or item['title']
         item['version'] = item_version(item)
+        if (item.get('document_id') and item['assets']['text']['state'] != 'ready'
+                and not library._entry_path(item['document_id']).is_file()):
+            item['document_id'] = None
+        for key, asset in list(item.get('previous_media', {}).items()):
+            if media_file_identity(asset.get('path')) != asset.get('file_identity'):
+                item['previous_media'].pop(key)
         item['save_pending'] = item['state'] not in ACTIVE and self._pending_extraction_result(bid, item)
         item['attempt_count'] = len(item.pop('attempts', [])) + bool(item.get('attempt_id'))
         return item
 
-    def show_extraction(self, batch_id, offset=0, limit=None, include_hidden=False, locate_index=None):
+    def show_extraction(self, batch_id, offset=0, limit=None, include_hidden=False, locate_index=None, *, stored=None):
         if type(include_hidden) is not bool or (locate_index is not None and type(locate_index) is not int):
             raise ValueError('任务查询范围无效')
         with self.lock:
-            batch = deepcopy(self._extraction_live(batch_id))
-            all_items = batch['items']
+            live = self._extraction_live(batch_id, stored)
+            all_items = live['items']
+            batch = {k:deepcopy(v) for k,v in live.items() if k not in {'items','plan'}}
             shown = [i for i in all_items if include_hidden or not i.get('hidden')]
             if locate_index is not None:
                 position = next((n for n,i in enumerate(shown) if i['index']==locate_index), None)
@@ -809,9 +1099,11 @@ class ExtractionBatchMixin:
                 offset = max(0, position//25*25)
                 batch['focus_position'] = position
                 batch['focus_index'] = locate_index
-            counts = {s:sum(i['state']==s for i in all_items if not i.get('hidden')) for s in
-                      ('draft','queued','running','settling','paused','succeeded','failed','interrupted','cancelled','duplicate','recovery_required')}
-            batch.pop('plan', None)
+            counts = dict.fromkeys(('draft','queued','running','settling','paused','succeeded','failed',
+                                    'interrupted','cancelled','duplicate','recovery_required'), 0)
+            for item in all_items:
+                if not item.get('hidden') and item['state'] in counts:
+                    counts[item['state']] += 1
             page = shown[offset:offset+limit] if limit is not None else shown[offset:]
             batch['items'] = [self._extraction_public_item(batch_id,i) for i in page]
             batch.update(total=len(shown),original_total=len(all_items), visible_total=sum(not i.get('hidden') for i in all_items),

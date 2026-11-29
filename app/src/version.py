@@ -7,8 +7,8 @@ from pathlib import Path
 import stat
 import sys
 
-__version__ = "4.3.4"
-__build__ = "20261109.3"
+__version__ = "4.4.1"
+__build__ = "20261129.9"
 __channel__ = "production"
 
 _PROFILE_CHANNELS_BY_PARTS = {

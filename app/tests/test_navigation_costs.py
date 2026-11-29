@@ -10,11 +10,18 @@ from src.ui.main_window import MainWindow
 class NavigationCostsTests(unittest.TestCase):
     def test_web_workspace_keeps_frame_without_synthetic_resize(self):
         from PySide6.QtCore import QSize
-        calls=[]
-        page=SimpleNamespace(resize=lambda *args:calls.append(args),layout=lambda:None)
-        shell=SimpleNamespace(library_page=page,stack=SimpleNamespace(currentWidget=lambda:page,size=lambda:QSize(1200,800)))
-        MainWindow._relayout_active_page(shell)
-        self.assertEqual(calls,[(QSize(1200,800),)])
+        for name in ("library_page", "comment_library_page"):
+            with self.subTest(page=name):
+                calls = []
+                page = SimpleNamespace(resize=lambda *args: calls.append(args), layout=lambda: None)
+                shell = SimpleNamespace(
+                    library_page=None,
+                    comment_library_page=None,
+                    stack=SimpleNamespace(currentWidget=lambda: page, size=lambda: QSize(1200, 800)),
+                )
+                setattr(shell, name, page)
+                MainWindow._relayout_active_page(shell)
+                self.assertEqual(calls, [(QSize(1200, 800),)])
 
     def test_voice_page_never_scans_hidden_model_size(self):
         from tests.test_voice_page_model_shell import VoicePageModelShellTests,VoicePage,_Cfg,_Main

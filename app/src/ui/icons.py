@@ -24,6 +24,8 @@ CONSUMER_ICON_STROKE = 1.8
 _PATHS = {
     "browser": '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 9h20M6 6.5h.1M9 6.5h.1"/>',
     "shield": '<path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6l8-3Z"/><path d="m8 12 3 3 5-6"/>',
+    "workspace_comment": '<path d="M4 4h16v12H9l-5 4z M8 8h8 M8 12h5"/>',
+    "comment_library": '<path d="M3 4h13v9H7l-4 3z M7 7.5h5 M8 16h9l4 4V8h-2"/>',
     "workspace_grid": '<path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/>',
     "workspace_doc": '<path d="M6 3h8l4 4v14H6z M14 3v5h4 M9 12h6 M9 16h6"/>',
     "trash": '<path d="M3 6h18 M9 6V3h6v3 M5 6l1 15h12l1-15 M10 10v7 M14 10v7"/>',

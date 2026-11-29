@@ -116,6 +116,30 @@ class WhisperRepetitionTests(unittest.TestCase):
         self.assertEqual(self.engine.transcribe(Path("fixture.wav")).text, value["text"])
         self.infer.assert_called_once()
 
+    def test_full_window_decoder_loop_is_never_saved_as_success(self):
+        captured = {"text": "你做" + " orig" * 221, "segments": [
+            {"text": "你做" + " orig" * 221, "start": 0., "end": 27.09}]}
+        repeated = "你做笔记" + "帮我" * 70
+        self.infer.side_effect = [captured, {"text": repeated, "segments": [
+            {"text": repeated, "start": 0., "end": 27.09, "compression_ratio": 6.71, "tokens": [42] * 224}]}]
+        with self.assertRaisesRegex(IncompleteTranscription, "换|选择"):
+            self.engine.transcribe(Path("fixture.wav"))
+        self.assertEqual(self.infer.call_count, 2)
+
+    def test_full_window_malformed_decoding_recovers_without_editing_speech(self):
+        first = "你坐会" + "�" * 440
+        self.infer.side_effect = [
+            {"text": first, "segments": [{"text": first, "start": 0., "end": 27.09}]},
+            clean()]
+        self.assertEqual(self.engine.transcribe(Path("fixture.wav")).text, clean()["text"])
+
+    def test_fast_chant_below_decode_budget_is_preserved(self):
+        value = "加油" * 65
+        self.infer.return_value = {"text": value, "segments": [
+            {"text": value, "start": 0., "end": 30., "compression_ratio": 6, "tokens": [42] * 132}]}
+        self.assertEqual(self.engine.transcribe(Path("fixture.wav")).text, value)
+        self.infer.assert_called_once()
+
     def test_short_stutter_is_preserved(self):
         self.infer.return_value = {"text": "我我我", "language": "zh", "segments": [
             {"text": "我我我", "start": 0., "end": .02}]}

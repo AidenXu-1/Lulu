@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' qrc:; style-src 'self'; img-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Lulu · 评论采集</title>
+  <link rel="stylesheet" href="../shared/select-controls.css">
+  <link rel="stylesheet" href="workspace.css">
+  <link rel="stylesheet" href="tasks.css">
+</head>
+<body class="embedded">
+  <main id="library">
+    <header class="heading"><h1>评论采集</h1><button id="library-back" class="btn quiet" type="button" hidden><i data-icon="back"></i><span>返回评论库</span></button></header>
+    <section id="record" aria-labelledby="record-title" hidden>
+      <h2 id="record-title"></h2>
+      <div class="record-info">
+        <time id="record-published" hidden></time>
+        <time id="record-time"></time>
+        <span id="record-summary" role="status"></span>
+        <button id="record-filter" type="button" class="btn quiet" aria-pressed="false" hidden></button>
+        <button id="record-details" type="button" class="btn quiet" aria-haspopup="dialog" hidden>采集详情</button>
+        <button id="record-delete" type="button" class="btn quiet record-delete" aria-haspopup="dialog" hidden>删除记录</button>
+        <button id="record-retry" type="button" class="btn quiet" hidden>重试</button>
+      </div>
+    </section>
+    <section id="catalog" aria-label="评论库内容" hidden>
+      <div class="catalog-tools">
+        <label class="catalog-search"><i data-icon="search"></i><input type="search" id="catalog-search" maxlength="300" aria-label="搜索作品、评论或回复" placeholder="搜索作品、评论或回复"><kbd aria-hidden="true">⌘ F</kbd></label>
+        <button id="feed-stars" class="btn quiet" type="button" hidden><i data-icon="star"></i>我的收藏</button>
+        <button id="feed-deleted" class="btn quiet" type="button" hidden><i data-icon="trash"></i>旧版已删除</button>
+        <button id="feed-recover" class="btn quiet" type="button" hidden title="选择从 macOS 废纸篓取出的 Lulu 采集记录文件">恢复记录…</button>
+        <div id="task-actions" class="task-actions" role="group" aria-label="采集记录操作" hidden>
+          <span id="task-selected" role="status"></span>
+          <button id="task-select-all" type="button" class="btn quiet">全选</button>
+          <button id="task-delete-selected" type="button" class="btn secondary" aria-haspopup="dialog" disabled>删除所选</button>
+        </div>
+      </div>
+      <div class="catalog-scroll">
+        <div id="catalog-items"></div>
+        <div id="material-items" hidden></div>
+        <div id="catalog-feedback" role="status"></div>
+        <button type="button" class="btn quiet" id="catalog-action" hidden></button>
+      </div>
+      <footer class="actions" id="feed-actions">
+        <div class="selection"><span id="feed-picked" role="status">已选 0 条</span><button id="feed-clear" class="btn quiet" hidden>清空选择</button></div>
+        <div class="action-buttons"><button id="feed-copy" class="btn secondary" disabled>复制</button><button id="feed-export" class="btn secondary" disabled>导出 CSV</button><button id="feed-cite" class="btn primary" disabled>引用到文稿</button></div>
+      </footer>
+    </section>
+    <template id="material-row"><article class="material">
+      <div class="material-line"><div class="material-pick"><label class="material-check"><input type="checkbox"></label><span class="material-body"><span class="reply-context" hidden></span><span class="material-text"></span></span></div>
+        <div class="material-meta"><span class="material-likes"></span><button type="button" class="btn quiet thread-toggle" hidden aria-expanded="false"></button></div>
+        <button type="button" class="btn quiet star" aria-pressed="false" aria-label="收藏"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 2.7 5.6 6.2.9-4.5 4.3 1.1 6.2-5.5-2.9-5.5 2.9 1.1-6.2-4.5-4.3 6.2-.9Z"/></svg></button>
+      </div></article></template>
+    <section class="source" aria-label="作品来源">
+      <form id="load-form" novalidate>
+        <div class="link-heading">
+          <label for="work-url">作品链接</label>
+          <div class="account" role="group" aria-label="抖音账号">
+            <span class="account-name" aria-hidden="true">抖音账号</span>
+            <span class="account-status" id="account-status" role="status"><i aria-hidden="true"></i><span>连接中</span></span>
+            <button class="btn secondary account-button" type="button" id="account-login" aria-describedby="account-status" disabled>登录</button>
+          </div>
+        </div>
+        <div class="form-line">
+          <div class="url-wrap"><i data-icon="link"></i><input id="work-url" type="text" autocomplete="off" spellcheck="false" placeholder="粘贴抖音作品链接或分享文案" aria-describedby="link-status"></div>
+          <button class="btn primary read" type="submit" aria-live="polite">读取作品</button>
+        </div>
+        <div class="collection-feedback">
+          <span id="link-status" role="status"></span>
+          <button id="retry-archive" class="btn quiet" type="button" hidden>重试保存</button>
+        </div>
+      </form>
+      <article class="source-band" hidden aria-labelledby="work-title">
+        <div class="source-meta">
+          <span class="sample-label"><i data-icon="film"></i>待保存作品</span>
+        </div>
+        <div class="work">
+          <h2 id="work-title"></h2>
+          <button id="details-button" aria-haspopup="dialog" class="btn quiet details-button" type="button">采集详情 <i data-icon="chevron"></i></button>
+        </div>
+      </article>
+    </section>
+
+    <section id="collection-tasks" aria-labelledby="task-list-title" hidden>
+      <h2 id="task-list-title">最近采集</h2>
+      <div class="collection-scroll">
+        <div class="collection-cards"></div>
+        <div class="collection-list-feedback">
+          <p id="recent-status" role="status"></p>
+          <button id="recent-more" class="btn quiet" type="button" hidden>更多记录</button>
+        </div>
+      </div>
+    </section>
+    <template id="collection-task">
+      <span class="collection-card-head">
+        <time class="task-date">
+          <span class="calendar-leaf" aria-hidden="true">
+            <span class="task-month"></span><span class="task-day"></span>
+          </span>
+          <span class="task-hour" aria-hidden="true"></span>
+        </time>
+        <span class="task-work">
+          <strong class="task-title"></strong>
+          <span class="work-publication">作品发布 <time hidden></time></span>
+        </span>
+      </span>
+      <span class="collection-card-foot">
+        <span class="capture-measures">
+          <span>实收一级评论 <strong class="root-count"></strong></span>
+          <span class="replies-read">实收回复 <strong class="reply-count-label"></strong><span class="reply-limit" hidden></span></span>
+        </span>
+        <span class="open-task">查看评论<span class="task-arrow" aria-hidden="true"></span></span>
+      </span>
+    </template>
+
+    <section class="results" aria-labelledby="list-heading" hidden>
+      <div class="results-tools">
+        <div class="heading-sort">
+          <h2 id="list-heading">一级评论 <span id="total"></span></h2>
+          <div class="sort-picker"><span>排序</span>
+            <select id="comment-order" aria-label="一级评论排序">
+              <option value="most">点赞最多</option>
+              <option id="oldest-order" value="oldest">最早发布</option>
+            </select>
+          </div>
+        </div>
+        <span class="complete"><span class="dot"></span><span id="range-note">等待读取</span></span>
+        <div class="range-picker">
+          <span class="range-label" id="range-label">提取范围</span>
+          <div class="segments" role="radiogroup" aria-labelledby="range-label">
+            <label><input type="radio" name="range-mode" data-mode="all" value="all" checked><span>全部</span></label>
+            <label><input type="radio" name="range-mode" data-mode="top" value="top"><span>前 N 条</span></label>
+          </div>
+        </div>
+        <div class="parameter-slot" id="top-options" inert>
+          <input id="top" class="quantity-field" type="text" inputmode="numeric" autocomplete="off" value="100" aria-label="查看条数">
+          <span class="quantity-unit" aria-hidden="true">条</span>
+        </div>
+      </div>
+      <div class="table-shell" id="scroll-area" tabindex="0" aria-label="可滚动的评论列表">
+        <table>
+          <colgroup><col class="check-col"><col class="rank-col"><col><col class="likes-col"><col class="reply-col"></colgroup>
+          <thead><tr><th><label class="check-hit"><input type="checkbox" id="select-all" aria-label="勾选或取消当前范围的全部一级评论" title="勾选或取消当前范围的全部一级评论"><span class="journal-pick-label">全选评论</span></label></th><th scope="col" id="position-head">名次</th><th scope="col">评论内容</th><th scope="col" id="sort-head" aria-sort="descending">点赞</th>
+            <th scope="col" class="reply"><label class="check-hit bulk-replies" title="全选或取消当前范围的全部回复"><input type="checkbox" id="select-all-replies" aria-label="全选当前范围的回复" disabled><span><span class="bulk-prefix">全选</span>回复</span></label></th>
+          </tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <div id="empty" role="status" hidden></div>
+      </div>
+      <footer class="actions"><div class="selection"><span class="select-icon"><i data-icon="checklist"></i></span><span id="picked" role="status"></span></div><div class="action-buttons"><button id="record-cite" class="btn secondary" type="button" hidden>引用到文稿</button><button class="btn secondary" id="copy" type="button"><i data-icon="copy"></i>复制</button><button id="export" aria-haspopup="dialog" type="button" class="btn primary"><i data-icon="download"></i>导出 CSV</button></div></footer>
+    </section>
+  </main>
+  <dialog id="details" aria-labelledby="details-heading"><div class="dialog-heading"><h2 id="details-heading">采集详情</h2><button class="btn quiet close" aria-label="关闭采集详情" autofocus><i data-icon="close"></i></button></div><p id="detail-title"></p><dl id="facts"></dl></dialog>
+  <dialog id="export-dialog" aria-labelledby="export-heading">
+    <form method="dialog" class="export-options">
+      <h2 id="export-heading">导出 CSV</h2>
+      <p id="export-summary"></p>
+      <label class="include-replies"><input type="checkbox" id="include-replies"><span id="include-label">包含楼中楼回复</span></label>
+      <div class="dialog-actions"><button class="btn secondary" type="submit" value="cancel">取消</button><button id="confirm-export" class="btn primary" type="button">导出</button></div>
+    </form>
+  </dialog>
+  <dialog id="unsaved-dialog" aria-labelledby="unsaved-heading"><form method="dialog" class="export-options">
+    <h2 id="unsaved-heading">上一份评论尚未入库</h2><p>继续读取其他作品会替换当前结果。你也可以返回重试保存，或先导出 CSV。</p>
+    <div class="dialog-actions"><button class="btn secondary" value="cancel" autofocus>返回</button><button class="btn primary" value="continue">继续读取</button></div>
+  </form></dialog>
+  <dialog id="quote-dialog" aria-labelledby="quote-heading"><form method="dialog" class="export-options">
+    <h2 id="quote-heading">引用到文稿</h2><label for="quote-target">目标文稿</label><select id="quote-target"></select>
+    <label class="include-replies" id="quote-context-label"><input type="checkbox" id="quote-context" checked>带上回复所回应的原话</label>
+    <p id="quote-note" role="status"></p><div class="dialog-actions"><button value="cancel" class="btn secondary">取消</button><button id="quote-save" type="button" class="btn primary">写入并打开</button></div>
+  </form></dialog>
+  <dialog id="delete-capture-dialog" aria-labelledby="delete-capture-heading"><form method="dialog" class="export-options">
+    <h2 id="delete-capture-heading">删除这次采集？</h2>
+    <div id="delete-capture-subject"><strong></strong><time></time></div>
+    <p>所选记录的评论、回复和收藏会一起移到 macOS 废纸篓。</p>
+    <p id="delete-capture-status" class="delete-capture-status" role="status"></p>
+    <div class="dialog-actions"><button id="delete-capture-cancel" value="cancel" class="btn secondary" autofocus>取消</button><button id="delete-capture-confirm" type="button" class="btn danger">移到废纸篓</button></div>
+  </form></dialog>
+  <div id="toast" role="status" hidden></div>
+  <script src="qrc:/qtwebchannel/qwebchannel.js"></script>
+  <script src="../shared/channel.js"></script>
+  <script src="../shared/collection-login.js"></script>
+  <script src="../shared/select-controls.js"></script>
+  <script src="library.js"></script>
+  <script src="tasks.js"></script>
+  <script src="workspace.js"></script>
+</body>
+</html>

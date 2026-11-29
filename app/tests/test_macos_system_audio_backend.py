@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from src.core.recording import RecordingRequest, RecordingSource
+from src.core.recording import RecordingRequest, RecordingSource, RecordingUse
 from src.core.recording.macos_system_audio import (
     MacOSSystemAudioBackend,
     MacOSSystemAudioSession,
@@ -45,13 +45,34 @@ class _FakeProcess:
 
 
 class MacOSSystemAudioSessionTests(unittest.TestCase):
-    def _session(self, root: Path, process: _FakeProcess):
+    def _session(self, root: Path, process: _FakeProcess, use=RecordingUse.TRANSCRIPTION):
         output = root / "system.m4a"
         stop_file = root / "system.stop"
-        request = RecordingRequest(source=RecordingSource.SYSTEM_AUDIO, output_path=output)
+        request = RecordingRequest(source=RecordingSource.SYSTEM_AUDIO, output_path=output, use=use)
         return MacOSSystemAudioSession(request, process, stop_file, stdout_queue=__import__("queue").Queue())
 
+    def test_silent_output_is_rejected_and_cleaned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            session = self._session(root, _FakeProcess())
+            session.request.output_path.write_bytes(b"silent")
+            with mock.patch(
+                "src.core.recording.macos_system_audio._decode_to_wav",
+                return_value=True,
+            ), mock.patch(
+                "src.core.recording.macos_system_audio._wav_stats",
+                return_value={"duration": 2.0, "rms": 0.0, "peak": 0.0},
+            ):
+                with self.assertRaises(RecordingBackendError):
+                    session.stop()
 
+            self.assertFalse(session.request.output_path.exists())
+
+    def test_missing_output_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = self._session(Path(tmp), _FakeProcess())
+            with self.assertRaises(RecordingBackendError):
+                session.stop()
 
     def test_unreadable_container_is_not_reported_as_success(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -59,9 +80,51 @@ class MacOSSystemAudioSessionTests(unittest.TestCase):
             session.request.output_path.write_bytes(b'broken-container')
             with mock.patch.object(audio,'_decode_to_wav',return_value=False):
                 with self.assertRaisesRegex(RecordingBackendError,'无法读取'):session.stop()
+            self.assertEqual(session.request.output_path.read_bytes(), b'broken-container')
+
+    def test_analysis_timeout_preserves_transcription_but_cleans_temporary_voice_samples(self):
+        for use in RecordingUse:
+            with self.subTest(use=use), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                session = self._session(root,_FakeProcess(),use)
+                output = session.request.output_path
+                output.write_bytes(b'completed capture')
+                analysis = output.with_suffix('.analysis.wav')
+                analysis.write_bytes(b'incomplete analysis')
+                with mock.patch.object(audio,'_decode_to_wav',side_effect=subprocess.TimeoutExpired('fixture',30)):
+                    with self.assertRaises(RecordingBackendError) as error:
+                        session.stop()
+                self.assertFalse(analysis.exists() or (root/'system.stop').exists())
+                if use == RecordingUse.TRANSCRIPTION:
+                    self.assertIn(str(output),str(error.exception))
+                    self.assertEqual(output.read_bytes(),b'completed capture')
+                else:
+                    self.assertFalse(output.exists())
+
+    def test_cancel_cleans_partial_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            process = _FakeProcess(returncode=None)
+            session = self._session(root, process)
+            session.request.output_path.write_bytes(b"partial")
+
+            session.cancel()
+
+            self.assertTrue(process.terminated)
             self.assertFalse(session.request.output_path.exists())
 
+    def test_timeout_kills_process_and_cleans_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            process = _FakeProcess(returncode=None, timeout=True)
+            session = self._session(root, process)
+            session.request.output_path.write_bytes(b"partial")
 
+            with self.assertRaises(RecordingBackendError):
+                session.stop()
+
+            self.assertTrue(process.terminated)
+            self.assertFalse(session.request.output_path.exists())
 
 
 class SystemAudioStartupTests(unittest.TestCase):

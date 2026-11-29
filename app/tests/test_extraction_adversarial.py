@@ -169,6 +169,88 @@ class ExtractionCloudTransportTests(unittest.TestCase):
             self.start(service, unknown, action);self.settled(service)
         self.assertEqual(state['calls'], before)
 
+    def test_retry_after_an_app_restart_honors_the_providers_persisted_deadline(self):
+        from src.core.engines.cloud_limits import RateGate
+        service, state = self.cloud(status=429)
+        state['retry_after'] = 3600
+        plan = self.stage(service, 'rate-restart', 0, 1)
+        self.start(service, plan)
+        self.settled(service)
+        self.assertEqual(state['calls'], 1)
+        reopened = BatchService(None)
+        state['status'] = 200
+        clock = [100.]
+        from src.core.secrets import get_config
+        from src.core.engines.cloud_requests import CloudBatchEngine
+        config = get_config('custom_openai')
+        other = CloudBatchEngine('custom_openai', {**config, 'base_url':config['base_url'] + '/other'})
+        try:
+            reopened._seed_extraction_usage(other, 'custom_openai')
+            self.assertEqual(other.gate.blocked_until, 0.)
+        finally:
+            other.close()
+        gate = RateGate(clock=lambda: clock[0], endpoint=config['base_url'].rstrip('/'))
+        reached = threading.Event()
+        acquire = gate.acquire
+        def observe(*args):
+            reached.set()
+            return acquire(*args)
+        with patch('src.core.engines.cloud_requests.shared_gate', return_value=gate), \
+                patch.object(gate, 'acquire', side_effect=observe):
+            try:
+                self.start(reopened, plan, 'retry')
+                self.assertTrue(reached.wait(5))
+                self.assertGreater(gate.blocked_until - clock[0], 3590)
+                self.assertEqual(state['calls'], 1)
+            finally:
+                clock[0] += 3601
+                self.settled(reopened)
+        self.assertEqual(state['calls'], 2)
+
+    def test_old_refusal_without_an_endpoint_protects_only_the_original_work(self):
+        from src.core.engines import cloud_limits
+        service, state = self.cloud(status=429)
+        state['retry_after'] = 3600
+        plan = self.stage(service, 'old-rate-refusal', 0, 1)
+        self.start(service, plan)
+        self.settled(service)
+        batch = service._read(plan['batch_id'])
+        batch['items'][0]['cloud_attempt'].pop('endpoint_id')
+        service._save(batch, batch['items'][0])
+        reopened = BatchService(None)
+        state['status'] = 200
+        with patch.dict(cloud_limits._gates, clear=True):
+            self.start(reopened, plan, 'retry')
+            self.settled(reopened)
+            self.assertEqual(state['calls'], 1)
+            fresh = self.stage(reopened, 'new-work', 1, 1)
+            self.start(reopened, fresh)
+            self.settled(reopened)
+            self.assertEqual(state['calls'], 2)
+            batch = reopened._read(plan['batch_id'])
+            for attempt in batch['items'][0]['attempts']:
+                if attempt.get('cloud_attempt'):
+                    attempt['cloud_attempt']['not_before'] = 1
+            reopened._save(batch, batch['items'][0])
+            self.start(reopened, plan, 'retry')
+            self.settled(reopened)
+            self.assertEqual(state['calls'], 3)
+
+    def test_load_balancer_timeout_cannot_resend_after_restart(self):
+        service, state = self.cloud(status=502)
+        state['error_message'] = 'upstream load balancer timeout'
+        plan = self.stage(service, 'gateway-timeout', 0, 1)
+        self.start(service, plan)
+        self.settled(service)
+        reopened = BatchService(None)
+        item = reopened.show(plan['batch_id'])['items'][0]
+        self.assertEqual(item['assets']['text']['state'], 'unknown')
+        with patch.object(reopened, '_prepare_cloud_engine', side_effect=AssertionError('unexpected retry')):
+            for action in ('start', 'retry', 'resume'):
+                self.start(reopened, plan, action)
+                self.settled(reopened)
+        self.assertEqual(state['calls'], 1)
+
     def test_regular_cancel_preserves_a_late_cloud_success(self):
         service, state = self.cloud(hold=True)
         plan = self.stage(service, 'cancel-sent', 0, 1)

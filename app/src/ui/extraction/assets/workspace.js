@@ -1,5 +1,5 @@
 const $=s=>document.querySelector(s);
-let skippedGroups=[],tasks=[],filter='single',page='extract',urlText='',recording=false,recordBusy='',source='麦克风',recordFolder='',recSeconds=0;
+let skippedGroups=[],tasks=[],filter='single',page='extract',urlText='',recording=false,recordBusy='',recordStopRetry=false,source='麦克风',recordFolder='',recSeconds=0;
 let modelOptions=[],chosenModel='',modelMenuOpen=false,modelTab='local',modalTaskTarget=null,folderTarget=null;
 let expanded=new Set(),bridge=null,sequence=0,pending=new Map(),toastTimer,previousFocus;
 paths.monitor='M3 4h18v12H3z M12 16v5 M8 21h8';paths.mix='M3 8h3l4 8h4l4-8h3 M3 16h3l4-8h4l4 8h3';
@@ -36,12 +36,7 @@ function grab(e){
 }
 function changeChoice(target,key,value){act('choice',{ids:targetsFor(target).map(t=>t.id),key,value})}
 function chooseFolder(kind){act('folder',{kind,ids:kind==='task'?targetsFor(folderTarget).map(t=>t.id):[]})}
-function syncRecordSource(value){
- const group=document.querySelector('.record-source');
- if(group){group.dataset.source=value;group.querySelectorAll('button').forEach(button=>{const selected=button.textContent===value;button.classList.toggle('on',selected);button.setAttribute('aria-pressed',String(selected))})}
-}
-function setSource(value){syncRecordSource(value);act('record_source',{value})}
-function toggleRecord(){act('record')}
+function setSource(value){recorderCard.select(value);act('record_source',{value})}
 function cancelRecord(){act('record_cancel')}
 function start(id){act('start',{ids:[id]})}
 function startAll(group=null){
@@ -65,12 +60,13 @@ function toast(text){clearTimeout(toastTimer);const el=$('#toast');el.textConten
 function openModal(title,content,kind=''){
  if($('#modalback').hidden)previousFocus=document.activeElement;
  modelMenuOpen=false;renderModelPicker();
- $('.modal').dataset.kind=kind;$('#modal-title').textContent=title;$('#modal-content').innerHTML=content;
+ $('#modalback').dataset.kind=kind;$('#modalback').inert=false;
+ $('.modal').dataset.kind=kind;$('#modal-title').title=title;$('#modal-title').textContent=title;$('#modal-content').innerHTML=content;
  $('#modalback').hidden=false;$('#main').inert=true;$('#modalback button').focus();
 }
 function closeModal(){
  if($('#modalback').hidden)return;
- modalTaskTarget=null;$('#modalback').hidden=true;$('#main').inert=false;
+ modalTaskTarget=null;$('#modalback').inert=true;$('#modalback').hidden=true;$('#main').inert=false;
  if(previousFocus?.isConnected)previousFocus.focus({preventScroll:true});
 }
 function showError(id){const t=tasks.find(x=>x.id===id);if(t)openModal('本次未完成',`<p>${esc(t.error||t.message)}</p>${t.hasResult?`<button class="btn secondary" onclick="showResult(${id})">查看已保存结果</button>`:''}`)}
@@ -82,17 +78,38 @@ function resultAction(id,action){
 }
 function showResult(id){
  const t=tasks.find(x=>x.id===id);if(!t)return;
- const command=action=>`resultAction(${id},'${action}')`;
- const media=[['video','视频','play'],['cover','封面','image']].filter(([key])=>t.assets?.[key]);
- const document=t.hasDocument?`<section class="result-document" aria-label="文稿操作">
-  <div class="result-document-head"><span class="result-document-icon">${icon('file')}</span><div><h3>文稿</h3><p>${t.documentId?'已存入文稿库':'已完成转录'}</p></div><button class="btn primary" onclick="${command('view')}">查看文稿${icon('arrow')}</button></div>
-  <div class="result-document-tools"><button onclick="${command('copy')}">${icon('copy')}复制文案</button><button onclick="${command('export')}">${icon('upload')}导出文案</button></div>
+ openResultSheet(t,action=>`resultAction(${id},'${action}')`);
+}
+const resultNumber=new Intl.NumberFormat('zh-CN');
+const resultMetrics=[['like','点赞'],['favorite','收藏'],['comment','评论'],['share','分享']];
+function renderResultStats(sheet,counts){
+ for(const number of sheet.querySelectorAll('[data-result-count]')){
+  const value=counts?.[number.dataset.resultCount];
+  const known=Number.isSafeInteger(value)&&value>=0;
+  number.textContent=known?resultNumber.format(value):'-';
+  number.classList.toggle('unknown',!known);
+ }
+}
+function openResultSheet(t,command){
+ const action=(key,available)=>available?`onclick="${command(key)}"`:'disabled';
+ const docAction=key=>action(key,t.hasDocument);
+ const metrics=`<dl class="result-metrics" aria-label="作品互动数据">${resultMetrics.map(([key,label])=>`<div><dt>${label}</dt><dd data-result-count="${key}">-</dd></div>`).join('')}</dl>`;
+ const document=`<section class="result-document" aria-label="文稿操作">
+  <div class="result-document-head"><span class="result-document-icon">${icon('file')}</span><div><h3>文稿</h3><p>${t.hasDocument?(t.documentId?'已存入文稿库':'已完成转录'):'暂无文稿'}</p></div><button class="btn primary" ${docAction('view')}>查看文稿${icon('arrow')}</button></div>
+  <div class="result-document-tools"><button ${docAction('copy')}>${icon('copy')}复制文案</button><button ${docAction('export')}>${icon('upload')}导出文案</button></div>
  </section><section class="result-destinations" aria-label="继续使用文稿">
-  <button onclick="${command('obsidian')}"><img src="assets/obsidian.png" alt="">存入 Obsidian</button><button onclick="${command('feishu')}"><img src="assets/feishu.png" alt="">存入飞书</button><button onclick="${command('voice')}">${icon('mic')}带入文案配音</button>
- </section>`:'';
- const files=media.length?`<section class="result-files" aria-label="已保存的素材">${media.map(([key,label,glyph])=>`<button class="result-file" onclick="${command(key)}" aria-label="在访达中显示${label}"><span class="result-file-icon">${icon(glyph)}</span><span><strong>${label}</strong><small>在访达中显示</small></span>${icon('folder')}</button>`).join('')}</section>`:'';
+  <button ${docAction('obsidian')}><img src="assets/obsidian.png" alt="">存入 Obsidian</button><button ${docAction('feishu')}><img src="assets/feishu.png" alt="">存入飞书</button><button ${docAction('voice')}>${icon('mic')}带入文案配音</button>
+ </section>`;
+ const files=`<section class="result-files" aria-label="素材">${[['video','视频','play'],['cover','封面','image']].map(([key,label,glyph])=>{
+  const available=!!t.assets?.[key];
+  const hint=available?'在访达中显示'+label:'暂无'+label;
+  return `<button class="result-file" title="${hint}" ${action(key,available)} aria-label="${hint}">${icon(glyph)}<span>${label}</span></button>`;
+ }).join('')}</section>`;
  const warning=t.error?`<section class="result-warning" role="status"><div>${icon('info')}<strong>部分内容未完成</strong></div><p>${esc(t.error)}</p>${t.state==='done'&&!t.readOnly?`<button class="textbtn" onclick="${command('retry_missing')}">${icon('refresh')}重试未完成的内容</button>`:''}</section>`:'';
- openModal(t.name,`<div class="result-assets"><div class="result-overview"><span class="result-state ${t.error?'partial':''}">${icon(t.error?'info':'check')}${t.error?'部分完成':'提取完成'}</span><span>${esc(platformName(t.platform))}</span>${t.elapsed?`<span>用时 ${clockText(t.elapsed)}</span>`:''}</div>${document}${files}${warning}${!document&&!files&&!warning?'<p class="result-empty">暂无可查看的结果</p>':''}</div>`,'result');
+ openModal(t.name,`<div class="result-assets"><div class="result-overview"><span class="result-state ${t.error?'partial':''}">${icon(t.error||t.stateLabel&&t.state!=='succeeded'?'info':'check')}${esc(t.stateLabel || (t.error?'部分完成':'提取完成'))}</span><span>${esc(platformName(t.platform))}</span>${t.elapsed?`<span>用时 ${clockText(t.elapsed)}</span>`:''}${t.canRetranscribe?`<button class="result-redo" ${action('retranscribe',true)}>${icon('refresh')}重新转录</button>`:''}</div>${metrics}${document}${files}${warning}</div>`,'result');
+ const sheet=$('#modal-content').firstElementChild;
+ renderResultStats(sheet,t.stats);
+ return sheet;
 }
 function positionWorkbench(){const w=$('#workbench'),h=$('.pagehead'),error=$('#startup-error'),space=h.offsetHeight+parseFloat(getComputedStyle(h).marginBottom)+(error.hidden?0:error.offsetHeight+parseFloat(getComputedStyle(error).marginBottom));const offset=!tasks.length&&!skippedGroups.length&&!workspaceBatches.length&&!legacyBatchCount&&!batchError?Math.max(0,($('#main').clientHeight-w.offsetHeight)/2-parseFloat(getComputedStyle($('#workspace')).paddingTop)-space-14):0;w.style.transform=`translateY(${offset}px)`}
 function updateLayout(){const exiting=document.querySelector('.task-exit'),present=tasks.length||skippedGroups.length||nativeVisibleBatches().length||batchError||exiting||boardCards.size;$('#workspace').classList.toggle('empty-workspace',!present);$('#board').hidden=!present;requestAnimationFrame(positionWorkbench)}
@@ -160,12 +177,13 @@ function receive(s){
  expanded=new Set(s.expanded||[]);skippedGroups=s.skippedGroups||[];
  const next=batchError+legacyBatchCount+JSON.stringify(workspaceBatches)+JSON.stringify(skippedGroups)+JSON.stringify(s.tasks.map(t=>[...taskStructure(t),(s.expanded||[]).includes(t.group)]));
  tasks=s.tasks;
- const rec=JSON.stringify([s.recording,s.recordFolder,s.recordBusy]);
- recording=s.recording;recordBusy=s.recordBusy||'';source=s.source;recordFolder=s.recordFolder;recSeconds=s.recSeconds;
- if(rec!==intakeState){intakeState=rec;renderIntake()}
- else{
-  syncRecordSource(source);
-  if($('#recTime')&&!recordBusy){$('#recTime').textContent=recordTime();document.querySelector('.record-trigger')?.setAttribute('aria-label',`结束录音，已录制${recordTime()}`)}
+ deckState=s.recordDeck;
+ recorderCard=deckState?dualRecorderCard:legacyRecorderCard;
+ const rec=JSON.stringify([s.recording,s.recordFolder,s.recordBusy,s.recordStopRetry,s.source,deckState]);
+ recording=s.recording;recordBusy=s.recordBusy||'';recordStopRetry=Boolean(s.recordStopRetry);source=s.source;recordFolder=s.recordFolder;recSeconds=s.recSeconds;
+ if(!intakeState)renderIntake();
+ if(rec!==intakeState || (!deckState && document.querySelector('.record-source').dataset.source!==source)){
+  intakeState=rec;recorderCard.update();
  }
  const mods=JSON.stringify([s.models,s.model]);modelOptions=s.models;chosenModel=s.model;
  if(mods!==modelsState){modelsState=mods;renderModelPicker()}

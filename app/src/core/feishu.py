@@ -29,7 +29,7 @@ import threading
 import time
 from typing import Callable, Iterable
 from urllib.parse import parse_qs, quote, urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 import zlib
 
 from . import obsidian, secrets
@@ -1838,6 +1838,8 @@ def _upload_bitable_image_once(
     file_name: str,
     mime_type: str,
     data: bytes,
+    *,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> str:
     import requests
 
@@ -1854,24 +1856,30 @@ def _upload_bitable_image_once(
         "extra": (None, extra),
         "file": (file_name, data, mime_type),
     }
-    response = _bitable_media_request(
-        lambda: requests.post(
+    def send():
+        if is_cancelled and is_cancelled():
+            raise FeishuApiError("cover_cancelled_before_send", "封面上传已停止。")
+        return requests.post(
             f"{_BASE}{_BITABLE_MEDIA_PATH}",
             headers={"Authorization": f"Bearer {token}"},
             files=files,
             timeout=(10, 120),
             allow_redirects=False,
         )
-    )
+    response = _bitable_media_request(send)
     _reject_post_redirect(response)
+    status = getattr(response, "status_code", None)
+    if isinstance(status, int) and (status == 408 or status >= 500):
+        raise FeishuTransportError(retryable_not_sent=False, uncertain=True,
+                                   message="封面上传回包异常，请先在飞书核对。")
     try:
         raw = response.json()
     except Exception as exc:  # noqa: BLE001 - 不回显响应体
         raise FeishuApiError("invalid_response", "飞书素材上传返回异常。") from exc
-    if not isinstance(raw, dict) or "code" not in raw:
+    if not isinstance(raw, dict) or type(raw.get("code")) is not int:
         raise FeishuApiError("invalid_response", "飞书素材上传返回异常。")
     payload = _check(raw)
-    file_token = _valid_file_token(payload.get("file_token"))
+    file_token = _valid_file_token(payload.get("file_token")) if isinstance(payload, dict) else ""
     if not file_token:
         raise FeishuApiError("missing_file_token", "飞书素材上传未返回有效回执。")
     return file_token
@@ -1884,6 +1892,7 @@ def upload_bitable_image(
     data: bytes,
     *,
     token: str | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> BitableCoverUploadReceipt:
     """串行调用方使用的单附件上传；只对明确未发送或 1061045 重试一次。"""
 
@@ -1904,6 +1913,7 @@ def upload_bitable_image(
                 file_name,
                 mime_type,
                 data,
+                is_cancelled=is_cancelled,
             )
             return BitableCoverUploadReceipt(
                 status="uploaded",
@@ -1917,6 +1927,9 @@ def upload_bitable_image(
                 reason_code="cover_upload_uncertain",
             )
         except FeishuApiError as exc:
+            if exc.code == "cover_cancelled_before_send":
+                return BitableCoverUploadReceipt(status="final_failed", attempts=attempts - 1,
+                                                 reason_code="cover_upload_cancelled")
             if exc.code == 1061045 and attempts < 2:
                 time.sleep(0.2)
                 continue
@@ -1949,9 +1962,9 @@ def upload_bitable_image(
                     ),
                 )
             return BitableCoverUploadReceipt(
-                status="final_failed",
+                status="upload_uncertain",
                 attempts=attempts,
-                reason_code="cover_upload_internal_failed",
+                reason_code="cover_upload_uncertain",
             )
 
 
@@ -2464,7 +2477,15 @@ def _batch_records(
     *,
     action: str,
     is_cancelled: Callable[[], bool] | None = None,
+    single_update_token: str | None = None,
+    validate_before_write: Callable[[], None] | None = None,
 ) -> BitableBatchReceipt:
+    if single_update_token is not None:
+        if action != 'update' or len(records) != 1:
+            raise ValueError('一次附件补写只能对应一条原记录')
+        request_id = UUID(single_update_token)
+        if request_id.version != 4 or str(request_id) != single_update_token:
+            raise ValueError('附件补写标识无效')
     token = _user_token()
     cancelled = is_cancelled or (lambda: False)
     succeeded = 0
@@ -2480,7 +2501,7 @@ def _batch_records(
         if cancelled():
             cancelled_indexes.extend(range(i, len(records)))
             break
-        client_token = str(uuid4())
+        client_token = single_update_token or str(uuid4())
         client_tokens.append(client_token)
         path = (
             f"/bitable/v1/apps/{app_token}/tables/{table_id}/records/"
@@ -2492,6 +2513,11 @@ def _batch_records(
             attempt += 1
             try:
                 with _bitable_table_write_lock(app_token, table_id):
+                    if validate_before_write:
+                        validate_before_write()
+                    if cancelled():
+                        cancelled_indexes.extend(range(i, len(records)))
+                        break
                     data = _api(
                         "POST",
                         path,
@@ -2526,6 +2552,8 @@ def _batch_records(
                         if offset < len(indexes):
                             record_id_by_index.append((indexes[offset], record_id))
                 break
+        if cancelled_indexes:
+            break
         if stop_after_uncertain:
             next_index = i + len(chunk)
             cancelled_indexes.extend(range(next_index, len(records)))
@@ -2567,6 +2595,8 @@ def batch_update_records(
     records: list,
     *,
     is_cancelled: Callable[[], bool] | None = None,
+    client_token: str | None = None,
+    validate_before_write: Callable[[], None] | None = None,
 ) -> BitableBatchReceipt:
     """只更新已有 record_id；附件后补不得调用新增记录。"""
 
@@ -2579,6 +2609,8 @@ def batch_update_records(
         records,
         action="update",
         is_cancelled=is_cancelled,
+        single_update_token=client_token,
+        validate_before_write=validate_before_write,
     )
 
 

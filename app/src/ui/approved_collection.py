@@ -2,10 +2,8 @@
 from __future__ import annotations
 
 from datetime import datetime
-import os
 from pathlib import Path
 import subprocess
-import tempfile
 from urllib.parse import urlsplit
 
 from PySide6.QtCore import QTimer
@@ -13,6 +11,7 @@ from PySide6.QtGui import QTextDocument
 from PySide6.QtWidgets import QFileDialog, QVBoxLayout, QWidget
 
 from ..core.collect import export
+from ..core.collect.table_file import TableDestination
 from ..core.collect.history import HistoryError
 from .approved_workspaces import ApprovedWorkspaceView
 from .collection_history_dialog import CollectionHistoryDialog, _MoveRecords
@@ -62,7 +61,7 @@ class ApprovedCollection(CollectionPage):
             ('preview.css','refinements.css','alignment.css','workspace.css','control-density.css',
              'focus-motion.css','record-management.css','embedded.css','backend-contract.js','filters.js',
              'workspace.js','record-picker.js','material.js','collection.js','feishu.js'),
-            ('select-controls.css','select-controls.js','channel.js','lulu.png','paper.png'),
+            ('select-controls.css','select-controls.js','channel.js','lulu.png','paper.png','collection-login.js'),
             self._opened,
             {
                 'mode':self._mode, 'inspect_link':self._inspect_link, 'collect':self._collect,
@@ -581,29 +580,20 @@ class ApprovedCollection(CollectionPage):
             self._export_pending = False
         if not target or self._shutting_down:
             return done(dict(saved=False))
-        path = Path(target).with_suffix('.'+format)
+        destination = TableDestination.selected(target, '.' + format)
         writer=export.write_csv if format=='csv' else export.write_xlsx
 
         def write():
-            temporary = None
             try:
-                with tempfile.NamedTemporaryFile(prefix='.lulu-export-', suffix=path.suffix,
-                                                 dir=path.parent, delete=False) as staging:
-                    temporary = Path(staging.name)
-                writer(items, temporary, self._transcript_text_map())
-                if worker.isInterruptionRequested():
-                    return dict(saved=False)
-                os.replace(temporary, path)
-                return dict(saved=True,count=len(items))
+                saved = destination.write(lambda temporary: writer(items, temporary, export.saved_transcripts_for(items)),
+                                          worker.isInterruptionRequested)
+                return dict(saved=True, count=len(items)) if saved else dict(saved=False)
             except OSError:
                 raise ValueError('表格未能保存，请检查目标位置和可用空间后重试。') from None
             except ValueError:
                 raise
             except Exception:
                 raise ValueError('表格未能生成，原文件已保留，请稍后重试。') from None
-            finally:
-                if temporary is not None:
-                    temporary.unlink(missing_ok=True)
 
         worker = _CallWorker(write)
         worker.setParent(self)
@@ -670,7 +660,8 @@ class ApprovedCollection(CollectionPage):
         done(True)
 
     def _manuscript(self,done,*,id):
-        if not any(item.stable_key==id for item in self._items):
+        item = next((item for item in self._items if item.stable_key == id), None)
+        if item is None:
             raise ValueError('文稿不在当前记录')
-        text=self._transcript_text_map().get(id,'')
+        text=export.saved_transcripts_for([item]).get(id,'')
         done(dict(text=text) if text else None,message='' if text else '未找到已保存文稿')

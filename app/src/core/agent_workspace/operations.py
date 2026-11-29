@@ -38,29 +38,50 @@ def actual_file(value, *, maximum=None):
     return path
 
 
-def publish_bytes(store, request_id, target, payload, intent):
+def publish_bytes(store, request_id, target, payload, intent, *, content_hash=None):
     """A durable reservation recovers a committed file after a lost reply."""
     from ..link_extraction_jobs import open_destination, _check_destination
     identity(request_id)
     target = Path(target)
     if not target.is_absolute() or '..' in target.parts or not target.name:
         raise ValueError('请指定完整导出文件位置')
-    parent, fd, folder_identity = open_destination(str(target.parent))
     key = 'file-export:' + request_id
     sha = hashlib.sha256(payload).hexdigest()
-    intent = documents.digest(encode([intent, str(target), sha]))
+    fingerprint = content_hash(payload) if content_hash else sha
+
+    def intent_for(digest):
+        return documents.digest(encode([intent, str(target), digest]))
+
+    current_intent = intent_for(fingerprint)
+    parent, fd, folder_identity = open_destination(str(target.parent))
     try:
         with _lock, library._transaction():
             old = store.preference(key)
-            if old and old['intent'] != intent:
+            if old and old['result']['path'] != str(target):
                 raise library.RevisionConflict('同一导出编号已有不同内容或位置，未覆盖')
+            saved = None
             if target.exists() or target.is_symlink():
-                if (not old or target.is_symlink() or not target.is_file()
-                        or hashlib.sha256(target.read_bytes()).hexdigest() != sha):
+                if not old or target.is_symlink() or not target.is_file():
                     raise library.RevisionConflict('导出文件名已存在或内容已变化，请换一个位置')
+                saved = target.read_bytes()
+                if hashlib.sha256(saved).hexdigest() != old['result']['sha256']:
+                    raise library.RevisionConflict('导出文件名已存在或内容已变化，请换一个位置')
+            if old and old['intent'] != current_intent:
+                # Older Excel receipts bound the original archive bytes. Only
+                # upgrade one after verifying the original file and its contents.
+                old_sha = old['result']['sha256']
+                if not (content_hash and old['intent'] == intent_for(old_sha)
+                        and (sha == old_sha or saved is not None and content_hash(saved) == fingerprint)):
+                    raise library.RevisionConflict('同一导出编号已有不同内容或位置，未覆盖')
+            if saved is not None:
+                _check_destination(parent, folder_identity)
+                if old['state'] == 'prepared':
+                    os.fsync(fd)
+                if old['state'] != 'committed' or old['intent'] != current_intent:
+                    store.preference(key, dict(intent=current_intent, result=old['result'], state='committed'))
                 return {**old['result'], 'reused': True}
             result = dict(path=str(target), bytes=len(payload), sha256=sha)
-            store.preference(key, dict(intent=intent, result=result, state='prepared'))
+            store.preference(key, dict(intent=current_intent, result=result, state='prepared'))
             temporary = '.lulu-export-' + os.urandom(16).hex()
             out = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
             try:
@@ -74,7 +95,7 @@ def publish_bytes(store, request_id, target, payload, intent):
                 _check_destination(parent, folder_identity)
             finally:
                 os.unlink(temporary, dir_fd=fd)
-            store.preference(key, dict(intent=intent, result=result, state='committed'))
+            store.preference(key, dict(intent=current_intent, result=result, state='committed'))
             return {**result, 'reused': False}
     finally:
         os.close(fd)
@@ -188,7 +209,7 @@ class ExpansionOperations:
             folder_id, name, group, media_directory, skipped)
 
     def batch_configure(self, request_id, batch_id, expected_hash, changes=None, engine=None):
-        """Edit only the explicit unstarted work versions, or an unstarted batch model."""
+        """Update idle work choices or the model for the next extraction."""
         return self.runtime.expansion_batches().configure_extraction(request_id, batch_id,
             expected_hash, changes, engine)
 
@@ -212,6 +233,9 @@ class ExpansionOperations:
     def batch_show(self, batch_id,offset=0,limit=None,include_hidden=False,locate_index=None):
         """Read overall progress and complete per-item results, failures and saved documents."""
         return self.runtime.expansion_batches().show(batch_id,offset,limit,include_hidden,locate_index)
+
+    def batch_result_stats(self, batch_id, index):
+        return self.runtime.expansion_batches().result_stats(batch_id, index)
 
     def batch_list(self):
         """List persistent batches, including interrupted batches from an earlier run."""
@@ -287,6 +311,62 @@ class ExpansionOperations:
         return dict(records=[dict(record_id=r.record_id, name=r.name, completion=r.completion,
             reason_code=r.reason_code, count=len(r.items)) for r in records])
 
+    def comments_prepare(self, request_id, source, include_replies=False):
+        from ..collect.comment_pages import single_work_url
+        identity(request_id)
+        if type(include_replies) is not bool:
+            raise ValueError('请选择是否读取楼内回复')
+        service = self.runtime.expansion_batches()
+        return service.prepare_collection_plan(dict(batch_id='batch-' + request_id, kind='comments',
+            source=single_work_url(source), include_replies=include_replies, network=True,
+            library_root=service.library_root, items=[]))
+
+    def comments_finish_replies(self, batch_id):
+        service = self.runtime.expansion_batches()
+        with service.lock:
+            batch = service._read(batch_id)
+            if batch['kind'] != 'comments' or not batch.get('include_replies'):
+                raise ValueError('请指定正在读取回复的评论任务')
+            if batch['state'] in ('succeeded', 'partial'):
+                return service.show(batch_id)
+            if batch_id not in service.workers or not batch.get('roots_ready'):
+                raise ValueError('请等一级评论读到末页后再结束回复读取')
+            service.halts[batch_id].set()
+            return service.show(batch_id)
+
+    def comments_read(self, batch_id, start_rank=1, end_rank=None, offset=0, limit=50):
+        from . import comments
+        meta, rows = comments.snapshot(self.runtime.expansion_batches(), batch_id)
+        rows = comments.rank_range(rows, start_rank, end_rank)
+        summaries = [{k:v for k,v in row.items() if k != 'thread'} for row in rows]
+        return {**meta, **comments.page(summaries, offset, limit)}
+
+    def comments_replies(self, batch_id, comment_id, offset=0, limit=50):
+        from . import comments
+        meta, rows = comments.snapshot(self.runtime.expansion_batches(), batch_id)
+        if meta['reply_status'] == 'not_requested':
+            raise ValueError('本次采集仅选择了一级评论')
+        root = next((r for r in rows if r['id'] == comment_id), None)
+        if root is None:
+            raise FileNotFoundError('所选评论不在本次结果中')
+        return {**meta, 'work_reply_status':meta['reply_status'], 'work_reply_count':meta['reply_count'],
+                'comment_id':comment_id, 'reply_count':len(root['thread']), 'declared_count':root['replies'],
+                'reply_status':'complete' if root['thread_complete'] else 'partial',
+                **comments.page(root['thread'], offset, limit)}
+
+    def comments_export(self, batch_id, path, request_id, format='csv', start_rank=1, end_rank=None,
+                        comment_ids=None, reply_ids=None, include_replies=False):
+        from . import comments
+        if format not in ('csv', 'json') or Path(path).suffix.lower() != '.' + format:
+            raise ValueError('请选择 CSV 或 JSON 文件位置')
+        meta, rows = comments.snapshot(self.runtime.expansion_batches(), batch_id)
+        groups = comments.selected_rows(comments.rank_range(rows, start_rank, end_rank), meta['reply_status'],
+                                        comment_ids, reply_ids, include_replies)
+        payload = comments.export_bytes(meta, groups, format, include_replies or bool(reply_ids))
+        return {**publish_bytes(self.store, request_id, path, payload, [batch_id, format]),
+                'reply_status':meta['reply_status'], 'root_count':sum(g['selected'] for g in groups),
+                'reply_count':sum(len(g['thread']) for g in groups)}
+
     def collect_select(self, record_id, item_keys, request_id, engine='local_sensevoice_q8',
                        folder_id=None, save_media=False, media_directory=None, operation='transcribe', outputs='video'):
         """Prepare selected collected videos; report image/article skips explicitly."""
@@ -328,23 +408,18 @@ class ExpansionOperations:
     def collect_export(self, record_id, format, path, request_id):
         """Export the selected history record to CSV/Excel with saved transcript text."""
         from ..collect.history import CollectionHistoryRepository
-        from ..collect.export import write_csv, write_xlsx, format_transcript_for_export
+        from ..collect.export import saved_transcripts_for, write_csv, write_xlsx, xlsx_content_hash
         record = next((r for r in CollectionHistoryRepository().load().active_records if r.record_id == record_id), None)
         if record is None:
             raise FileNotFoundError(record_id)
         if format not in {'csv', 'xlsx'} or Path(path).suffix.lower() != '.' + format:
             raise ValueError('请选择 CSV 或 Excel 文件位置')
-        transcripts = {}
-        for entry in library.list_entries():
-            transcript = library.load(entry['id'])
-            if transcript is not None:
-                for item in record.items:
-                    if item.work_url == transcript.source:
-                        transcripts[item.stable_key] = format_transcript_for_export(transcript)
+        transcripts = saved_transcripts_for(record.items)
         with tempfile.TemporaryDirectory(prefix='lulu-collection-export-') as folder:
             output = Path(folder) / ('collection.' + format)
             (write_csv if format == 'csv' else write_xlsx)(record.items, output, transcripts=transcripts)
-            return publish_bytes(self.store, request_id, path, output.read_bytes(), [record.to_dict(), format])
+            return publish_bytes(self.store, request_id, path, output.read_bytes(), [record.to_dict(), format],
+                                 content_hash=xlsx_content_hash if format == 'xlsx' else None)
 
     def order_folders(self, ordered_ids):
         """Save the explicit complete folder order; no document text is changed."""

@@ -123,7 +123,7 @@ def clear_login() -> bool:
     return True
 
 
-def _open_page(browser_path: str | None, *, is_cancelled=None):
+def open_douyin_session(browser_path: str | None, *, is_cancelled=None):
     """经共享壳打开抖音独立 profile；保留旧函数签名与 page 接口。"""
     from ..models_manager import app_data_dir
 
@@ -143,6 +143,10 @@ def _open_page(browser_path: str | None, *, is_cancelled=None):
                 "需要浏览器驱动组件(DrissionPage)未就绪。请确认已安装依赖。", code=exc.code
             ) from exc
         raise DouyinCollectError("专用浏览器暂时无法使用。", code=exc.code) from exc
+
+
+# The homepage collector also uses this shared session factory.
+_open_page = open_douyin_session
 
 
 def _cookie_names(page) -> set:

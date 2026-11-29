@@ -238,7 +238,7 @@ def _write_row(record: WorkArchiveRecord, target: dict, fields: list[dict], acco
         response = feishu._api('POST',path,feishu._user_token(),json={'records':[row]})
         rows = response.get('records') or []
         returned_id = str(rows[0].get('record_id') or '') if len(rows)==1 else ''
-        if not returned_id:
+        if not returned_id or (record_id and returned_id != record_id):
             raise feishu.FeishuTransportError(retryable_not_sent=False,uncertain=True,message='飞书未返回完整保存结果，请先核对。')
         receipt.update(state='done', record_id=returned_id)
         store.write(key,receipt)
@@ -253,34 +253,92 @@ def _write_row(record: WorkArchiveRecord, target: dict, fields: list[dict], acco
         raise
 
 
+def _attach_cover(record, target, field, receipt, key, store, cancelled):
+    from .collect import export
+
+    attached = receipt.setdefault('attachments', {})
+    pending = attached.get('pending_cover', {})
+    if cancelled():
+        return '封面已停止，可重试补充'
+    selection = digest([receipt['operation_id'], record.cover_local_path])
+    source = digest(record.cover_local_path)
+    selected_field = digest([selection, field['field_id']])
+    if attached.get('cover_selection') == selected_field:
+        return ''
+    image = None
+    if pending.get('selection') != selection:
+        try:
+            image = export.read_bitable_cover(record.cover_local_path)
+        except export.ManagedCoverMissing:
+            if pending.get('source') != source or not pending.get('file_token'):
+                raise
+    if image is not None:
+        path, mime, data = image
+        image_hash = hashlib.sha256(data).hexdigest()
+        if attached.get('cover') == digest([image_hash, field['field_id']]):
+            attached['cover_selection'] = selected_field
+            return ''
+        if pending.get('sha256') != image_hash:
+            if cancelled():
+                return '封面已停止，可重试补充'
+            # A crash after sending but before receiving a token must not replay the image.
+            pending = {'sha256':image_hash, 'selection':selection, 'source':source}
+            store.write(key, {**receipt, 'attachments':{**attached, 'pending_cover':pending}})
+            attached['pending_cover'] = pending
+            upload = feishu.upload_bitable_image(target['app_token'], 'cover' + path.suffix.lower(), mime, data,
+                                                 is_cancelled=cancelled)
+            if upload.status == 'final_failed':
+                del attached['pending_cover']
+                if upload.reason_code == 'cover_upload_cancelled':
+                    return '封面已停止，可重试补充'
+                return '封面上传失败，可重试补充'
+            if upload.status == 'uploaded' and upload.file_token:
+                pending['file_token'] = upload.file_token
+    pending.update(selection=selection, source=source)
+    file_token = pending.get('file_token')
+    if not file_token:
+        return '封面上传结果待核对，请先在飞书确认'
+
+    row = {'record_id':receipt['record_id'], 'fields':{field['field_name']:[{'file_token':file_token}]}}
+    update_hash = digest([field['field_id'], row])
+    if pending.get('update_hash') != update_hash:
+        pending.update(update_hash=update_hash, client_token=str(uuid4()))
+    # Even if the response is lost, retry the same cell with the same uploaded
+    # bytes. A previous success mark is no longer reliable once this write starts.
+    attached.pop('cover', None)
+    attached.pop('cover_selection', None)
+    store.write(key, receipt)
+    def validate_column():
+        current = mapping.validate_mapping(table_fields(target['app_token'], target['table_id']),
+                                           {'cover_local_path': target['field_map']['cover_local_path']})
+        if current['cover_local_path']['field_name'] != field['field_name']:
+            raise ValueError('封面列已改名，请重新读取列对应。')
+    result = feishu.batch_update_records(target['app_token'], target['table_id'], [row],
+                                         client_token=pending['client_token'], is_cancelled=cancelled,
+                                         validate_before_write=validate_column)
+    if result.record_ids != (receipt['record_id'],) or not result.complete:
+        return '封面已上传，尚未确认写入原记录，可重试补充'
+    attached['cover'] = digest([pending['sha256'], field['field_id']])
+    attached['cover_selection'] = selected_field
+    del attached['pending_cover']
+    return ''
+
+
 def _attachments(record, target, fields, receipt, account, store, cancelled):
     """Only already-managed local files; no remote downloads during a save."""
-    from .collect import export
     from .collect.bitable_media import prepare_bitable_media
     from types import SimpleNamespace
     chosen = mapping.validate_mapping(fields, target['field_map'])
     failed = []
-    attached = dict(receipt.get('attachments') or {})
+    attached = receipt.setdefault('attachments', {})
     key = _receipt_key(account, target['app_token']+'/'+target['table_id'],record)
     if cancelled():
         return ['附件已停止，可重试补充'] if any(k in chosen and getattr(record,k,'') for k in ('cover_local_path','media_local_path')) else []
     if 'cover_local_path' in chosen and record.cover_local_path and not cancelled():
         try:
-            path = export.resolve_managed_cover_file(record.cover_local_path)
-            if path is None:
-                raise ValueError('封面不在 Lulu 受管目录')
-            data = path.read_bytes()
-            mime = export._cover_payload_mime(path,data)
-            field_name = chosen['cover_local_path']['field_name']
-            mark = digest([hashlib.sha256(data).hexdigest(), chosen['cover_local_path']['field_id']])
-            if attached.get('cover') != mark:
-                upload = feishu.upload_bitable_image(target['app_token'], 'cover'+path.suffix.lower(), mime, data)
-                if upload.status != 'uploaded':
-                    raise ValueError('封面上传未完成')
-                result = feishu.batch_update_records(target['app_token'],target['table_id'],[{'record_id':receipt['record_id'],'fields':{field_name:[{'file_token':upload.file_token}]}}])
-                if result.succeeded != 1:
-                    raise ValueError('封面关联未完成')
-                attached['cover']=mark
+            issue = _attach_cover(record, target, chosen['cover_local_path'], receipt, key, store, cancelled)
+            if issue:
+                failed.append(issue)
         except Exception:
             failed.append('封面未完成，可重试补充')
     if 'media_local_path' in chosen and record.media_local_path:
@@ -297,7 +355,6 @@ def _attachments(record, target, fields, receipt, account, store, cancelled):
                 attached['media']=mark
         except Exception:
             failed.append('音视频附件未完成，可重试补充')
-    receipt['attachments']=attached
     store.write(key,receipt)
     return failed
 

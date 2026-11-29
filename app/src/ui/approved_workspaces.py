@@ -102,12 +102,14 @@ class WorkspaceBridge(QObject):
 
 
 class ApprovedWorkspaceView(QWebEngineView):
-    def __init__(self, parent, folder, files, shared, opened, actions, *, payload_limits=None):
+    def __init__(self, parent, folder, files, shared, opened, actions, *, payload_limits=None, fragment=""):
         prepare_webengine_runtime()
         super().__init__(parent)
         root = Path(asset('approved_workspaces')).resolve()
         local = root / folder
         entry = QUrl.fromLocalFile(str(local / 'index.html'))
+        if fragment:
+            entry.setFragment(fragment)
         allowed = [local / file for file in ('index.html', *files)]
         allowed.extend(root / 'shared' / file for file in shared)
         # The engine tears down a page before it can safely retire its profile.

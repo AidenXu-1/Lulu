@@ -72,7 +72,7 @@ class LiveMainWindowTests(unittest.TestCase):
         self.assertTrue(main.center_wrap.property('paperTextureActive'))
         self.assertTrue(main.titlebar_paper_center.property('paperTextureActive'))
         self.assertIs(main._ensure_page_loaded(8),main.stack.widget(0))
-        self.assertEqual(main.stack.count(),10)
+        self.assertEqual(main.stack.count(),12)
         # Actual native window render. Fixtures contain no real user data or credentials.
         proof = os.environ.get('LULU_LIVE_PROOF_PATH')
         if proof:

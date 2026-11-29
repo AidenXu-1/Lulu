@@ -351,12 +351,6 @@ def _douyin_public_detail_fallback(
     if not is_douyin_video_cdn(play_url):
         raise RuntimeError("抖音公开详情返回了非允许媒体地址")
 
-    stats = {
-        "like": item.like,
-        "favorite": item.collect,
-        "share": item.share,
-        "comment": item.comment,
-    }
     author = {"name": item.author_name}
     if item.author_id:
         author["sec_uid"] = item.author_id
@@ -370,7 +364,7 @@ def _douyin_public_detail_fallback(
     return (
         play_url,
         item.title,
-        stats,
+        item.interaction_stats,
         author,
         identity,
         cover_url,

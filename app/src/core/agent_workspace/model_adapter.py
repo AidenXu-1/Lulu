@@ -72,7 +72,7 @@ def stream(config, system, messages, *, tools=(), on_text=lambda text: None,
                 raise ModelInterrupted('任务已取消')
             with client.stream('POST', url, headers=headers, json=payload) as response:
                 if response.status_code != 200:
-                    explanations = {401: '密钥无效或已过期', 402: '余额或套餐额度不足', 403: '当前密钥没有访问权限',
+                    explanations = {400: '模型拒绝了请求格式', 401: '密钥无效或已过期', 402: '余额或套餐额度不足', 403: '当前密钥没有访问权限',
                                     404: '模型或接口地址不可用', 429: '请求频率或额度受限'}
                     reason = explanations.get(response.status_code, '服务暂时不可用')
                     raise RuntimeError(f'{reason}（HTTP {response.status_code}）；没有切换供应商或重复发送')

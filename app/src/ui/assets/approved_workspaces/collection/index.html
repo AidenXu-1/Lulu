@@ -126,7 +126,7 @@
           <span id="activeCondition" class="condition-summary"></span><button class="text-button" id="clearCondition">清除此条件</button>
         </div></div>
 <div popover="auto" class="popover settings-popover" id="settingsPopover" aria-label="浏览器与登录">
-  <div class="settings-heading"><strong>浏览器与登录</strong><p>专用登录状态，与日常浏览器独立。</p></div>
+  <div class="settings-heading"><strong>浏览器与登录</strong><p>一次登录，主页和评论采集共用。</p></div>
   <div class="setting-row browser-row"><label for="browserChoice">浏览器</label><select id="browserChoice" aria-label="专用浏览器" title="选择下次采集使用的浏览器"><option>Chrome</option><option>Edge</option><option>Brave</option><option>Chromium</option></select></div>
   <div class="setting-row login-row"><span>登录状态</span><div class="session-controls"><span class="session-state" id="loginStatus" role="status" data-connected="false"><i></i><span>未登录</span></span><button class="btn secondary compact" id="loginButton">登录</button><button class="btn quiet compact" id="clearLogin" title="清除专用会话的登录状态" hidden>清除登录</button></div></div>
   <p class="setting-notice"><i data-icon="help"></i><span id="loginNotice">部分采集受限或全量采集时，可在专用浏览器中自行登录。已取得的作品会保留。</span></p>
@@ -151,6 +151,7 @@
 <script src="material.js"></script>
 <script src="qrc:/qtwebchannel/qwebchannel.js"></script>
 <script src="../shared/channel.js"></script>
+  <script src="../shared/collection-login.js"></script>
 <script src="collection.js"></script>
 <script src="feishu.js"></script>
 </body></html>

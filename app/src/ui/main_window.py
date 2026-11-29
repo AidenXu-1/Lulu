@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from uuid import uuid4
 
 from PySide6.QtCore import (
     QEasingCurve,
@@ -19,6 +20,7 @@ from PySide6.QtCore import (
     QEventLoop,
     QPoint,
     QPointF,
+    QRect,
     QPropertyAnimation,
     QSize,
     QThread,
@@ -39,6 +41,8 @@ _DEFAULT_TASK_QUEUE_STORE = object()
 from ..edition import display_name
 APP_NAME = display_name()
 LIVE_RECORDING_PAGE = 9
+COMMENT_COLLECTION_PAGE = 10
+COMMENT_LIBRARY_PAGE = 11
 SIDEBAR_W = 232    # 左活动栏固定宽
 CENTER_MIN_W = 620
 ANIM_MS = 280      # 折叠/展开动画时长
@@ -270,6 +274,8 @@ class MainWindow(QWidget):
         self._system_rec_session = None
         self._mixed_rec_active = False
         self._mixed_pending_stop = False
+        self._mixed_failure_message = ""
+        self._recording_stop_retry = False
         self._mixed_system_result = None
         self._mixed_mic_path = None
         self._mixed_system_path = None
@@ -277,6 +283,10 @@ class MainWindow(QWidget):
         self._rec_elapsed = 0
         self._rec_elapsed_timer = QTimer(self)
         self._rec_elapsed_timer.timeout.connect(self._on_rec_elapsed_tick)
+        self.dual_recording = None
+        if sys.platform == 'darwin':
+            from .dual_recording import DualRecording
+            self.dual_recording = DualRecording(self)
         from .update_ui import UpdateController
         self.update_controller = UpdateController(
             active_work=lambda: self._install_preparation_pending or self.has_active_work(),
@@ -861,12 +871,16 @@ class MainWindow(QWidget):
         lay.addWidget(self._nav_label("工作台"))
         from .workbench_navigation import WorkbenchNavigation
         self.workbench_navigation = WorkbenchNavigation(self.workbench_consumer_theme)
-        for ico, text, index in (("headphones", "内容提取", 0), ("workspace_grid", "主页采集", 5),
+        for ico, text, index in (("headphones", "内容提取", 0), ("workspace_comment", "评论采集", COMMENT_COLLECTION_PAGE),
+                                 ("workspace_grid", "主页采集", 5),
                                  ("mic", "文案配音", 4), ("video", "直播录制", LIVE_RECORDING_PAGE)):
             self.workbench_navigation.add_row(index, self._page_nav(ico, text, index, live_count=0 if index == 0 else None))
         self.workbench_navigation.layout().addWidget(self._nav_label("素材库"))
         for ico, text, kind in (("workspace_doc", "文稿库", "transcript"),
                                 ("waveform", "音频库", "voice"), ("trash", "归档", "trash")):
+            if kind == "trash":
+                self.workbench_navigation.add_row(COMMENT_LIBRARY_PAGE,
+                    self._page_nav("comment_library", "评论库", COMMENT_LIBRARY_PAGE))
             self.workbench_navigation.add_row(('library', kind), self._library_nav(ico, text, kind))
         lay.addWidget(self.workbench_navigation)
         lay.addStretch(1)
@@ -1014,7 +1028,7 @@ class MainWindow(QWidget):
             self.open_material_entry(target.entry_id, kind=getattr(target, "library_kind", None))
             return
         index = getattr(target, "page_index", None)
-        if type(index) is int and index in range(LIVE_RECORDING_PAGE + 1):
+        if type(index) is int and index in range(COMMENT_LIBRARY_PAGE + 1):
             self._switch_page(index)
 
     def _request_update_install(self) -> None:
@@ -1115,6 +1129,105 @@ class MainWindow(QWidget):
         # Do not refresh a hidden dubbing workbench inside the settings click.
         QTimer.singleShot(0, self, lambda: workspace.publish(force=True))
 
+    def _prepare_comment_destination(self, number: int, digest: str) -> str | None:
+        if self.stack.currentIndex() != COMMENT_COLLECTION_PAGE or self._storage_relocation_in_progress:
+            return None
+        prepared = getattr(self, "_prepared_comment_record", None)
+        if prepared and prepared[:2] == (number, digest):
+            return prepared[2]
+        token = uuid4().hex
+        self._prepared_comment_record = (number, digest, token)
+        self._ready_comment_record = None
+        destination = self._ensure_page_loaded(COMMENT_LIBRARY_PAGE)
+        destination.resize(self.stack.contentsRect().size())
+        destination.prepare_record(number, digest, token)
+        return token
+
+    def _comment_frame_region(self) -> QRect:
+        return QRect(self.stack.mapTo(self.center_wrap, QPoint()), self.stack.size())
+
+    def _warm_comment_record(self, number: int, digest: str, frame: str) -> None:
+        if getattr(self, "_pending_comment_record", None):
+            return
+        token = self._prepare_comment_destination(number, digest)
+        if not token or not frame or self.comment_page._worker or self.comment_page._saving:
+            return
+        region = self._comment_frame_region()
+        old = getattr(self, "_warm_comment_frame", None)
+        identity = (token, frame, region, self.stack.devicePixelRatioF())
+        if old and old[0] == identity:
+            return
+        self._warm_comment_frame = (identity, self.center_wrap.grab(region))
+
+    def _warm_comment_library(self) -> None:
+        if self.stack.currentIndex() == COMMENT_COLLECTION_PAGE and not self._storage_relocation_in_progress:
+            self._ensure_page_loaded(COMMENT_LIBRARY_PAGE)
+
+    def _open_comment_record(self, number: int, digest: str, frame: str) -> None:
+        token = self._prepare_comment_destination(number, digest)
+        if token:
+            self._pressed_comment_frame = frame
+            self._pending_comment_record = token
+            if token == self._ready_comment_record:
+                self._show_prepared_comment_record(token)
+
+    def _show_prepared_comment_record(self, token: str) -> None:
+        prepared = getattr(self, "_prepared_comment_record", None)
+        if not prepared or token != prepared[2] or self.stack.currentIndex() != COMMENT_COLLECTION_PAGE:
+            return
+        self._ready_comment_record = token
+        if token != getattr(self, "_pending_comment_record", None):
+            return
+        self._pending_comment_record = self._prepared_comment_record = self._ready_comment_record = None
+        if self.stack.isVisible():
+            from .macos import set_native_view_opacity
+
+            region = self._comment_frame_region()
+            identity = (token, self._pressed_comment_frame, region, self.stack.devicePixelRatioF())
+            warm = getattr(self, "_warm_comment_frame", None)
+            previous_frame = warm[1] if warm and warm[0] == identity else self.center_wrap.grab(region)
+            self._warm_comment_frame = None
+            if not previous_frame.isNull():
+                cover = QLabel(self.stack)
+                cover.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors)
+                cover.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+                cover.setPixmap(previous_frame)
+                cover.setGeometry(self.stack.rect())
+                self._comment_record_cover = (token, cover)
+                cover.show()
+                set_native_view_opacity(cover, .995)
+        self._switch_page(COMMENT_LIBRARY_PAGE)
+        if self.stack.currentIndex() == COMMENT_LIBRARY_PAGE:
+            frame = getattr(self, "_comment_record_cover", None)
+            if frame:
+                frame[1].raise_()
+                QTimer.singleShot(450, self, lambda: self._finish_comment_record_reveal(token))
+            self.comment_library_page.reveal_record(token)
+        else:
+            self._finish_comment_record_reveal(token)
+
+    def _schedule_comment_record_reveal(self, token: str) -> None:
+        # Chromium's animation frame arrives before the native view is composited.
+        QTimer.singleShot(95, self, lambda: self._finish_comment_record_reveal(token))
+
+    def _finish_comment_record_reveal(self, token: str | None = None) -> None:
+        frame = getattr(self, "_comment_record_cover", None)
+        if frame and (token is None or token == frame[0]):
+            from .macos import set_native_view_opacity
+
+            self._comment_record_cover = None
+            cover = frame[1]
+            if token is not None and set_native_view_opacity(cover, 0):
+                QTimer.singleShot(45, cover, cover.deleteLater)
+            else:
+                cover.hide()
+                cover.deleteLater()
+
+    def _cancel_comment_record_preparation(self) -> None:
+        self._pending_comment_record = self._prepared_comment_record = self._ready_comment_record = None
+        self._warm_comment_frame = None
+        self.comment_library_page.cancel_record_preparation()
+
     def _switch_page(self, index: int, *, library_kind: str | None = None) -> None:
         if index in {3, 7}:  # Retired text workbenches now lead to the manuscript library.
             index = 2
@@ -1123,6 +1236,10 @@ class MainWindow(QWidget):
             index = 0
         if self._storage_relocation_in_progress and index != 6:
             return
+        if index != COMMENT_COLLECTION_PAGE and getattr(self, "_prepared_comment_record", None):
+            self._cancel_comment_record_preparation()
+        if index != COMMENT_LIBRARY_PAGE:
+            self._finish_comment_record_reveal()
         # Selection responds before a first-use page constructs its controls.
         self._sync_page_navigation(target_index=index, target_kind=library_kind)
         self._ensure_page_loaded(index)
@@ -1143,6 +1260,8 @@ class MainWindow(QWidget):
             QTimer.singleShot(0, self, lambda: self.voice_page.refresh() if self.stack.currentIndex() == 4 else None)
         elif index == 5:
             QTimer.singleShot(0, self, lambda: self.collection_page.refresh() if self.stack.currentIndex() == 5 else None)
+        elif index == COMMENT_COLLECTION_PAGE and self.comment_library_page is None:
+            QTimer.singleShot(160, self, self._warm_comment_library)
         self._sync_page_navigation()
         self._sync_toggle_icons()
 
@@ -1179,7 +1298,7 @@ class MainWindow(QWidget):
         if index is None:
             index = self.stack.currentIndex() if hasattr(self, "stack") else 0
         active = index == 0
-        shared_paper = index in (0, 1, 5, 6, LIVE_RECORDING_PAGE)
+        shared_paper = index in (0, 1, 5, 6, LIVE_RECORDING_PAGE, COMMENT_COLLECTION_PAGE, COMMENT_LIBRARY_PAGE)
         shell_rail_strength = self.workbench_consumer_theme.paper_rail_opacity
         shell_canvas_strength = self.workbench_consumer_theme.paper_canvas_opacity
         from .agent_workspace.shell_style import apply as apply_workspace_shell_style
@@ -1230,7 +1349,7 @@ class MainWindow(QWidget):
         if sz.width() > 2 and sz.height() > 2:
             # Chromium retains the previous page frame. A synthetic 1 px resize
             # invalidates it twice and visibly delays returning to the library.
-            if w is not self.library_page:
+            if w not in (self.library_page, self.comment_library_page):
                 w.resize(sz.width() - 1, sz.height())
             w.resize(sz)
         lay = w.layout()
@@ -1246,9 +1365,11 @@ class MainWindow(QWidget):
         self.library_page = None
         self.voice_page = None
         self.collection_page = None
+        self.comment_page = None
+        self.comment_library_page = None
         self.settings_page = None
         self.live_recording_page = None
-        for _ in range(1, LIVE_RECORDING_PAGE + 1):
+        for _ in range(1, COMMENT_LIBRARY_PAGE + 1):
             self.stack.addWidget(self._build_lazy_page_placeholder())
         self._switch_page(self._startup_target_page())
         QTimer.singleShot(350, self, self._prepare_library)
@@ -1294,6 +1415,8 @@ class MainWindow(QWidget):
             2: self.library_page,
             4: self.voice_page,
             5: self.collection_page,
+            COMMENT_COLLECTION_PAGE: getattr(self, "comment_page", None),
+            COMMENT_LIBRARY_PAGE: getattr(self, "comment_library_page", None),
             6: self.settings_page,
             LIVE_RECORDING_PAGE: self.live_recording_page,
         }.get(index)
@@ -1367,14 +1490,45 @@ class MainWindow(QWidget):
             from ..core.updater.manifest import is_safe_manual_url
             widget.manual_download.connect(lambda url: QDesktopServices.openUrl(QUrl(url)) if is_safe_manual_url(url) else None)
             self.settings_page = widget
+        elif index == COMMENT_LIBRARY_PAGE:
+            from .comment_collection import CommentCollectionPage
+            self.comment_library_page = widget = CommentCollectionPage(parent=self, library_mode=True)
+            widget.collect_requested.connect(lambda: self._switch_page(COMMENT_COLLECTION_PAGE))
+            widget.document_requested.connect(self.open_material_entry)
+            widget.record_prepared.connect(self._show_prepared_comment_record)
+            widget.record_revealed.connect(self._schedule_comment_record_reveal)
+            widget.records_changed.connect(self._refresh_recent_comment_records)
+        elif index == COMMENT_COLLECTION_PAGE:
+            from .comment_collection import CommentCollectionPage
+            from .collection_page import _detect_browsers
+
+            def browser_path():
+                if self.collection_page is not None:
+                    return self.collection_page._browser_path
+                return _detect_browsers()[0][1]
+
+            live = self._ensure_page_loaded(LIVE_RECORDING_PAGE)
+            self.comment_page = widget = CommentCollectionPage(browser_path, live, self)
+            widget.record_requested.connect(self._open_comment_record)
+            widget.record_warmed.connect(self._warm_comment_record)
+            widget.records_changed.connect(self._comment_collection_records_changed)
+            widget.archived.connect(lambda: self.comment_library_page and self.comment_library_page.refresh_library())
+            self.live_controller.activity_changed.connect(widget.refresh_account)
+            live.login_state_changed.connect(widget.refresh_account)
         elif index == LIVE_RECORDING_PAGE:
             from .approved_live_workspace import ApprovedLiveWorkspace
+            def collection_busy():
+                if getattr(getattr(self, "comment_page", None), "_worker", None) is not None:
+                    return True
+                page = self.collection_page
+                return bool(page and (page._collect_running() or any(worker and worker.isRunning()
+                            for worker in (page._login_worker, page._xhs_login_worker))))
+
             widget = ApprovedLiveWorkspace(self.live_controller, transcribe=self._live_transcribe, parent=self,
                 needs_attention=lambda: self.completion_feedback.needs_attention(
                     app_is_active=bool(getattr(self, "_window_is_active", True))
                 ),
-                collection_busy=lambda: bool(self.collection_page and (self.collection_page._collect_running() or
-                    any(w and w.isRunning() for w in (self.collection_page._login_worker, self.collection_page._xhs_login_worker)))))
+                collection_busy=collection_busy)
             self.live_recording_page = widget
         elif index == 8:
             return self.stack.widget(0)
@@ -1387,6 +1541,18 @@ class MainWindow(QWidget):
         self.stack.insertWidget(index, widget)
         self._scale_workspace_web_text(widget)
         return widget
+
+    def _comment_collection_records_changed(self, removed):
+        if not removed or self.comment_library_page is None:
+            return
+        prepared = getattr(self, "_prepared_comment_record", None)
+        if prepared and any(tuple(key) == prepared[:2] for key in removed):
+            self._cancel_comment_record_preparation()
+        self.comment_library_page.view.bridge.send("commentRecordsRemoved", removed)
+
+    def _refresh_recent_comment_records(self, removed):
+        if self.comment_page is not None:
+            self.comment_page.refresh_recent(removed)
 
     def _scale_workspace_web_text(self, widget) -> None:
         from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -1525,7 +1691,10 @@ class MainWindow(QWidget):
             self._toast("先粘贴一个链接吧")
             return
         from ..core import podcast
-        if podcast.looks_like_feed(text):       # 像播客 RSS 订阅 → 先解析、再选集
+        if podcast.looks_like_feed(text):
+            if not getattr(getattr(self, 'cfg', None), 'enable_link_download', True):
+                self._toast("链接下载已关闭，启用后可解析播客订阅，也可以导入本地文件")
+                return False
             if self._feed_worker is not None:
                 self._toast("正在解析播客订阅，请稍候")
                 return False
@@ -2389,8 +2558,12 @@ class MainWindow(QWidget):
 
     def _ensure_recorder(self):
         if getattr(self, "_recorder_obj", None) is None:
-            from .recorder import MicRecorder
-            self._recorder_obj = MicRecorder()
+            if sys.platform == 'darwin':
+                from .macos_metered_mic import MacWorkbenchMicRecorder
+                self._recorder_obj = MacWorkbenchMicRecorder(self)
+            else:
+                from .recorder import MicRecorder
+                self._recorder_obj = MicRecorder()
             self._recorder_obj.tick.connect(self._on_rec_tick)
             self._recorder_obj.finished.connect(self._on_rec_finished)
             self._recorder_obj.failed.connect(self._on_rec_failed)
@@ -2424,10 +2597,14 @@ class MainWindow(QWidget):
             self._recording_worker = None
             worker.deleteLater()
             loop.deleteLater()
-            self._publish_extraction_state()
+            # The caller settles the capture or reports failure before the next UI tick.
+            # Publishing here would briefly expose the idle button between device steps.
 
     def _toggle_record(self) -> None:
         if getattr(self, "_recording_busy", ""):
+            return
+        if getattr(self, "_recording_stop_retry", False):
+            MainWindow._retry_recording_stop(self)
             return
         if self._mixed_rec_active or self._mixed_pending_stop:
             self._stop_mixed_recording()
@@ -2475,7 +2652,10 @@ class MainWindow(QWidget):
         self._rec_cancel_requested = False
         self._rec_title = f"麦克风录音 {self._rec_started_label}"
         rec.start(path)
-        self._set_recording_ui("microphone")
+        if self._rec_cancel_requested and rec.is_recording():
+            rec.stop()
+        elif rec.is_recording():
+            self._set_recording_ui("microphone")
 
     def _start_system_recording(self) -> None:
         path = self._recording_path("系统声音录音")
@@ -2497,8 +2677,8 @@ class MainWindow(QWidget):
             self._toast(self._friendly_system_recording_error(exc))
             return
         if self._rec_cancel_requested:
-            self._run_recording_call("正在取消录音", self._system_rec_session.cancel)
-            self._system_rec_session = None
+            if not MainWindow._cancel_system_session(self):
+                return
             self._reset_rec_ui()
             self._toast("已取消录音，不会加入转录队列")
             return
@@ -2535,8 +2715,8 @@ class MainWindow(QWidget):
             self._toast(self._friendly_system_recording_error(exc))
             return
         if self._rec_cancel_requested:
-            self._run_recording_call("正在取消录音", self._system_rec_session.cancel)
-            self._system_rec_session = None
+            if not MainWindow._cancel_system_session(self):
+                return
             self._reset_rec_ui()
             self._toast("已取消录音，不会加入转录队列")
             return
@@ -2550,11 +2730,16 @@ class MainWindow(QWidget):
         self._mixed_system_path = system_path
         self._mixed_output_path = output_path
         rec.start(str(mic_path))
-        self._set_recording_ui("mixed")
+        if self._mixed_rec_active:
+            if self._rec_cancel_requested:
+                self._cancel_mixed_recording()
+            else:
+                self._set_recording_ui("mixed")
 
     def _set_recording_ui(self, source: str) -> None:
         self._rec_elapsed = 0
         if source in {"system_audio", "mixed"}:
+            self._rec_clock_started = time.monotonic()
             self._rec_elapsed_timer.start(1000)
         self._publish_extraction_state()
 
@@ -2579,9 +2764,14 @@ class MainWindow(QWidget):
             self._rec_elapsed_timer.stop()
             result = self._run_recording_call("正在保存录音", session.stop)
         except Exception as exc:
+            if self._rec_cancel_requested or session.is_active():
+                if not MainWindow._cancel_system_session(self):
+                    return
             self._system_rec_session = None
             self._reset_rec_ui()
-            self._toast(self._friendly_system_recording_error(exc))
+            self._toast("已取消录音，不会加入转录队列" if self._rec_cancel_requested
+                       else self._friendly_system_recording_error(exc))
+            self._rec_cancel_requested = False
             return
         self._system_rec_session = None
         self._on_rec_finished(str(result.output_path))
@@ -2599,10 +2789,14 @@ class MainWindow(QWidget):
             self._rec_elapsed_timer.stop()
             self._mixed_system_result = self._run_recording_call("正在保存录音", session.stop)
         except Exception as exc:
-            self._system_rec_session = None
+            if not session.is_active():
+                self._system_rec_session = None
             self._fail_mixed_recording(self._friendly_system_recording_error(exc))
             return
         self._system_rec_session = None
+        if self._mixed_failure_message:
+            self._fail_mixed_recording(self._mixed_failure_message)
+            return
         rec = self._ensure_recorder()
         if rec.is_recording():
             rec.stop()
@@ -2610,14 +2804,54 @@ class MainWindow(QWidget):
             self._finish_mixed_recording(self._mixed_mic_path)
 
     def _fail_mixed_recording(self, message: str) -> None:
+        self._mixed_pending_stop = True
         rec = getattr(self, "_recorder_obj", None)
         if rec is not None and rec.is_recording():
-            self._rec_cancel_requested = True
-            rec.stop()
-        self._cleanup_mixed_paths()
+            rec.stop(notify=False)
+        session = self._system_rec_session
+        if session is not None:
+            try:
+                self._run_recording_call("正在保存录音", session.stop)
+            except Exception:
+                if session.is_active():
+                    self._mixed_failure_message = message
+                    if not MainWindow._cancel_system_session(self):
+                        return
+            self._system_rec_session = None
+        if self._rec_cancel_requested:
+            self._cleanup_mixed_paths()
+            message = "已取消录音，不会加入转录队列"
+        else:
+            tracks = [p for p in (self._mixed_mic_path, self._mixed_system_path)
+                      if p and p.is_file()]
+            if tracks:
+                message += f"。录音轨道已保存在 {tracks[0].parent}：" + "、".join(p.name for p in tracks)
         self._clear_mixed_state()
         self._reset_rec_ui()
         self._toast(message)
+
+    def _cancel_system_session(self) -> bool:
+        session = self._system_rec_session
+        try:
+            self._run_recording_call("正在停止录音", session.cancel)
+        except Exception:
+            if session.is_active():
+                self._mixed_pending_stop = False
+                self._recording_stop_retry = True
+                self._rec_elapsed_timer.stop()
+                self._publish_extraction_state()
+                self._toast("录音设备尚未停止，已保留本次文件。请再点一次停止或取消。")
+                return False
+        self._recording_stop_retry = False
+        self._system_rec_session = None
+        return True
+
+    def _retry_recording_stop(self) -> None:
+        self._recording_stop_retry = False
+        if self._mixed_rec_active and not self._rec_cancel_requested:
+            self._fail_mixed_recording(self._mixed_failure_message)
+        else:
+            self._cancel_recording()
 
     def _cancel_recording(self) -> None:
         self._rec_cancel_requested = True
@@ -2627,9 +2861,9 @@ class MainWindow(QWidget):
         if self._mixed_rec_active or self._mixed_pending_stop:
             self._cancel_mixed_recording()
             return
-        if self._system_rec_session is not None and self._system_rec_session.is_active():
-            self._run_recording_call("正在取消录音", self._system_rec_session.cancel)
-            self._system_rec_session = None
+        if self._system_rec_session is not None:
+            if not MainWindow._cancel_system_session(self):
+                return
             self._reset_rec_ui()
             self._toast("已取消录音，不会加入转录队列")
             return
@@ -2640,20 +2874,19 @@ class MainWindow(QWidget):
         self._reset_rec_ui()
 
     def _cancel_mixed_recording(self) -> None:
-        if self._system_rec_session is not None and self._system_rec_session.is_active():
-            self._run_recording_call("正在取消录音", self._system_rec_session.cancel)
-        self._system_rec_session = None
-        rec = self._ensure_recorder()
-        if rec.is_recording():
-            rec.stop()
+        self._mixed_pending_stop = True
+        self._ensure_recorder().stop(notify=False)
+        if self._system_rec_session is not None and not MainWindow._cancel_system_session(self):
+            return
         self._cleanup_mixed_paths()
         self._clear_mixed_state()
+        self._rec_cancel_requested = False
         self._reset_rec_ui()
         self._toast("已取消录音，不会加入转录队列")
 
     def _on_rec_tick(self, sec: int) -> None:
-        self._rec_elapsed = int(sec)
-        self._publish_extraction_state()
+        if getattr(self, "_rec_active_source", "microphone") == "microphone":
+            self._rec_elapsed = int(sec)
 
     def _on_rec_elapsed_tick(self) -> None:
         if self._rec_active_source not in {"system_audio", "mixed"}:
@@ -2666,8 +2899,7 @@ class MainWindow(QWidget):
             else:
                 self._stop_system_recording()
             return
-        self._rec_elapsed += 1
-        self._on_rec_tick(self._rec_elapsed)
+        self._rec_elapsed = int(time.monotonic() - self._rec_clock_started)
 
     def _reset_rec_ui(self) -> None:
         self._rec_elapsed_timer.stop()
@@ -2675,6 +2907,12 @@ class MainWindow(QWidget):
 
     def _on_rec_finished(self, path: str) -> None:
         if self._mixed_rec_active or self._mixed_pending_stop:
+            if (getattr(self, "_recording_stop_retry", False) or
+                    self._mixed_pending_stop and getattr(self, "_recording_busy", "")):
+                # Finalization belongs to the pending system stop or its retry.
+                if path:
+                    self._mixed_mic_path = Path(path)
+                return
             self._finish_mixed_recording(Path(path) if path else None)
             return
         self._reset_rec_ui()
@@ -2691,13 +2929,26 @@ class MainWindow(QWidget):
         if not p or not p.exists() or p.stat().st_size == 0:
             self._toast("这段录音是空的，没有保存。")
             return
-        title = getattr(self, "_rec_title", None) or p.name
+        MainWindow._queue_saved_recording(self, p, "录音")
+
+    def _queue_saved_recording(self, path: Path, kind: str) -> None:
+        title = getattr(self, "_rec_title", None) or path.name
+        success = f"{kind}已加入转录队列，点卡片「开始」转写"
         batches = getattr(getattr(self, 'extraction_workspace', None), 'batches', None)
         if batches is not None and batches.enabled:
-            batches.stage([dict(source=str(p),title=title,outputs=['text'])],name=title)
+            failed = f"录音文件已保存在 {path}，加入队列失败，可从这里重新导入"
+            try:
+                pending = batches.stage([dict(source=str(path),title=title,outputs=['text'])],name=title)
+            except (ValueError, OSError, RuntimeError):
+                self._toast(failed)
+                return
+            def finished(reply):
+                if not batches.closing:
+                    self._toast(success if not reply.cancelled() and reply.exception() is None else failed)
+            pending.add_done_callback(finished)
         else:
-            self._add_task(str(p), "file", title)
-        self._toast("录音已加入转录队列，点卡片「开始」转写")
+            self._add_task(str(path), "file", title)
+            self._toast(success)
 
     def _finish_mixed_recording(self, mic_path: Path | None) -> None:
         if self._rec_cancel_requested:
@@ -2727,7 +2978,7 @@ class MainWindow(QWidget):
         try:
             self._run_recording_call("正在合并录音", lambda: self._mix_recording_tracks(mic_path, system_path, output_path))
         except Exception:
-            self._fail_mixed_recording("混合录音保存失败，请重新录制")
+            self._fail_mixed_recording("混合录音保存失败")
             return
         if self._rec_cancel_requested:
             self._cleanup_mixed_paths()
@@ -2735,19 +2986,13 @@ class MainWindow(QWidget):
             self._reset_rec_ui()
             self._toast("已取消录音，不会加入转录队列")
             return
+        if not output_path or not output_path.exists() or output_path.stat().st_size == 0:
+            self._fail_mixed_recording("混合录音保存失败")
+            return
         self._cleanup_mixed_track_paths()
         self._clear_mixed_state()
         self._reset_rec_ui()
-        if not output_path or not output_path.exists() or output_path.stat().st_size == 0:
-            self._toast("混合录音保存失败，请重新录制")
-            return
-        title = getattr(self, "_rec_title", None) or output_path.name
-        batches = getattr(getattr(self, 'extraction_workspace', None), 'batches', None)
-        if batches is not None and batches.enabled:
-            batches.stage([dict(source=str(output_path),title=title,outputs=['text'])],name=title)
-        else:
-            self._add_task(str(output_path), "file", title)
-        self._toast("混合录音已加入转录队列，点卡片「开始」转写")
+        MainWindow._queue_saved_recording(self, output_path, "混合录音")
 
     def _analyze_recording_file(self, path: Path) -> dict[str, object]:
         from ..core.recording import analyze_recording_file
@@ -2780,6 +3025,7 @@ class MainWindow(QWidget):
     def _clear_mixed_state(self) -> None:
         self._mixed_rec_active = False
         self._mixed_pending_stop = False
+        self._mixed_failure_message = ""
         self._mixed_system_result = None
         self._mixed_mic_path = None
         self._mixed_system_path = None
@@ -2787,7 +3033,13 @@ class MainWindow(QWidget):
 
     def _on_rec_failed(self, msg: str) -> None:
         if self._mixed_rec_active or self._mixed_pending_stop:
-            self._fail_mixed_recording("麦克风录制失败，请检查麦克风权限后重试")
+            message = "麦克风录制失败，请检查麦克风权限后重试"
+            if getattr(self, "_recording_stop_retry", False):
+                return
+            if self._mixed_pending_stop and getattr(self, "_recording_busy", ""):
+                self._mixed_failure_message = message
+            else:
+                self._fail_mixed_recording(message)
             return
         self._reset_rec_ui()
         self._toast(f"录音失败：{msg}")
@@ -3618,7 +3870,7 @@ class MainWindow(QWidget):
 
     def _reveal(self, path: str) -> None:
         try:
-            subprocess.run(["open", "-R", path], check=False)
+            subprocess.run(["open", "-R", path], check=True)
         except Exception:  # noqa: BLE001
             self._toast("无法在访达中定位该文件")
 
@@ -3637,13 +3889,16 @@ class MainWindow(QWidget):
         t = self._task(tid)
         if not t or t.kind != "link" or not (t.source or "").strip():
             return
+        self._open_source_url(t.source)
+
+    def _open_source_url(self, source: str) -> None:
         # 链接任务允许用户直接粘贴整段平台分享文案。转录链会先从文案
         # 中提取 URL，这里必须使用同一规则，不能把整段文案交给系统浏览器。
         from ..core.audio.extractor import extract_url
         from PySide6.QtGui import QDesktopServices
         from PySide6.QtCore import QUrl
 
-        url = extract_url(t.source)
+        url = extract_url(source)
         if not url:
             self._toast("没有找到可打开的原链接")
             return
@@ -3854,6 +4109,9 @@ class MainWindow(QWidget):
 
     def has_active_work(self) -> bool:
         """Single install gate for every user-visible long-running operation."""
+        deck = getattr(self, 'dual_recording', None)
+        if deck is not None and deck.active:
+            return True
         if getattr(self, '_external_core_busy', False):
             return True
         inheritance = getattr(self, '_legacy_inheritance', None)
@@ -3880,7 +4138,7 @@ class MainWindow(QWidget):
                 if session.is_active(): return True
             except Exception:
                 return True
-        owners = (self,) + tuple(getattr(self, name, None) for name in ("library_page", "voice_page", "collection_page", "settings_page"))
+        owners = (self,) + tuple(getattr(self, name, None) for name in ("library_page", "voice_page", "collection_page", "comment_page", "comment_library_page", "settings_page"))
         connection = getattr(getattr(self, "settings_page", None), "feishu_connection", None)
         if connection is not None and any(MainWindow._update_activity_running(w) for w in connection.owned_workers()):
             return True
@@ -4010,6 +4268,8 @@ class MainWindow(QWidget):
                 "library_page",
                 "voice_page",
                 "collection_page",
+                "comment_page",
+                "comment_library_page",
                 "settings_page",
             )
         )
@@ -4132,10 +4392,27 @@ class MainWindow(QWidget):
         return True
 
     def closeEvent(self, e):  # noqa: N802
-        if getattr(self, "_recording_busy", ""):
-            self._rec_cancel_requested = True
+        deck = getattr(self, 'dual_recording', None)
+        if deck is not None and deck.busy:
             e.ignore()
-            QTimer.singleShot(250, self.close)
+            self._toast('录音正在处理，请稍后退出。')
+            return
+        busy = getattr(self, "_recording_busy", "")
+        if not busy and getattr(self, "_recording_stop_retry", False):
+            MainWindow._retry_recording_stop(self)
+            if self._recording_stop_retry:
+                e.ignore()
+                return
+        if busy or getattr(self, "_mixed_pending_stop", False):
+            if busy == "正在准备录音":
+                self._rec_cancel_requested = True
+            e.ignore()
+            if not getattr(self, "_recording_close_scheduled", False):
+                self._recording_close_scheduled = True
+                def retry_close():
+                    self._recording_close_scheduled = False
+                    self.close()
+                QTimer.singleShot(250, self, retry_close)
             return
         if self.library_page is not None and hasattr(self.library_page, "flush_pending"):
             if not self.library_page.flush_pending(self.close):
@@ -4164,6 +4441,11 @@ class MainWindow(QWidget):
             if xhs_exit_action == "cancel":
                 e.ignore()
                 return
+            if deck is not None and deck.active:
+                deck.apply('finish')
+                if deck.active:
+                    e.ignore()
+                    return
             self._close_xhs_action = xhs_exit_action
             self._close_settling = True
             if hasattr(self, "_update_check_timer"):

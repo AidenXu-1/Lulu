@@ -45,7 +45,8 @@ class WorkspaceBatches(QObject):
     def __init__(self, widget):
         super().__init__(widget)
         self.widget, self.main = widget, widget.main
-        self.worker = None
+        self._stage_worker = None
+        self._command_worker = None
         self.commands, self.reads = [], []
         self.views, self.pages, self.selections = {}, {}, {}
         self._at = 0
@@ -58,8 +59,13 @@ class WorkspaceBatches(QObject):
         self.draining = False
         self.close_error = ''
         self.error = ''
+        self.history_error = ''
         self.undo = None
         self.legacy_count = 0
+
+    @property
+    def worker(self):
+        return self._command_worker or self._stage_worker
 
     @property
     def supported(self):
@@ -113,12 +119,19 @@ class WorkspaceBatches(QObject):
         return completion
 
     def _pump(self):
-        if self.worker is not None or self.closing:
+        if self._command_worker is not None or self.closing:
             return
         queue = self.commands if self.commands else self.reads
         if not queue:
             return
-        operation, arguments, callback, mutation, control_key, completion = queue.pop(0)
+        index = 0
+        if self._stage_worker is not None:
+            # Imports have distinct IDs and are not actionable until admitted.
+            # Preserve the order of edits and controls on existing tasks.
+            index = next((n for n, entry in enumerate(self.commands) if entry[0] != 'batch_stage'), None)
+            if index is None:
+                return
+        operation, arguments, callback, mutation, control_key, completion = queue.pop(index)
         try:
             if callable(arguments):
                 arguments = arguments()
@@ -136,7 +149,11 @@ class WorkspaceBatches(QObject):
         if dispatcher is None:
             from ...core.agent_workspace.client import dispatch
             dispatcher = dispatch
-        worker = self.worker = Request(dispatcher, operation, arguments)
+        worker = Request(dispatcher, operation, arguments)
+        if operation == 'batch_stage':
+            self._stage_worker = worker
+        else:
+            self._command_worker = worker
         worker.mutation = mutation
         worker.control_key = control_key
         def result(value, error):
@@ -148,7 +165,7 @@ class WorkspaceBatches(QObject):
                 return
             if not error:
                 try:
-                    callback(value)
+                    value = callback(value)
                 except Exception as exc:
                     error = (str(exc) if isinstance(exc,(ValueError,OSError,RuntimeError)) else
                              '任务返回内容未能核对，请刷新检查；未自动再次发送')
@@ -168,9 +185,12 @@ class WorkspaceBatches(QObject):
             if error:
                 completion.set_exception(RuntimeError(error))
             else:
-                completion.set_result(None)
+                completion.set_result(value)
         def settled():
-            self.worker = None
+            if operation == 'batch_stage':
+                self._stage_worker = None
+            else:
+                self._command_worker = None
             worker.deleteLater()
             if not self.closing:
                 self._pump()
@@ -178,6 +198,8 @@ class WorkspaceBatches(QObject):
         worker.result.connect(result)
         worker.finished.connect(settled)
         worker.start()
+        if operation == 'batch_stage' and self.commands:
+            self._pump()
 
     def _invalidate_poll(self, _path):
         self._poll_dirty = True
@@ -214,12 +236,16 @@ class WorkspaceBatches(QObject):
         self._poll_dirty = False
         active=set(); existing=set(self.views); requested=dict(self.pages)
         legacy_count=0; cursor=''
+        unavailable = []
         def accept(value):
             nonlocal legacy_count,cursor
             rows = value.get('batches', [])
             from ...core.engines.cloud_requests import cloud_ids
             legacy_count+=sum(not r.get('workspace') and r.get('engine') in cloud_ids() for r in rows)
             for row in rows:
+                if row.get('unavailable'):
+                    unavailable.append(row['batch_id'])
+                    continue
                 if not row.get('workspace'):
                     continue
                 bid = row['batch_id']; active.add(bid)
@@ -239,6 +265,8 @@ class WorkspaceBatches(QObject):
                 self._submit('batch_poll',{'pages':requested,'after':cursor},accept)
                 return
             self.legacy_count=legacy_count
+            self.history_error = (f'有 {len(unavailable)} 条批次记录暂时无法读取，原记录已保留。'
+                                  f'记录编号：{unavailable[0]}' if unavailable else '')
             self._last_full_poll = now
             for bid in existing-active:
                 self.views.pop(bid, None); self.pages.pop(bid, None); self.selections.pop(bid, None)
@@ -388,17 +416,36 @@ class WorkspaceBatches(QObject):
         def arguments():
             view = self.views[bid]
             return dict(request_id=uuid4().hex, batch_id=bid, expected_hash=view['plan_hash'], engine=engine)
-        self._submit('batch_configure', arguments, self._accept, mutation=True)
+        return self._submit('batch_configure', arguments, self._accept, mutation=True)
 
     def new_text(self, bid, index):
         view, item = self._row(bid, index)
-        from .. import dialogs
-        if not dialogs.confirm(self.main, '另建文案任务',
-                '原文稿和素材会保留。新任务可单独选择模型，点击开始后才会识别；使用云端会重新计费。是否创建？'):
-            return
-        self.stage([dict(source=item['source'],title=item['title'],
-                        outputs=['text'],new_text=True,prefer_subtitles=item['selection']['prefer_subtitles'])],
-                   name=item['title'],engine=view['engine'],folder_id=view['folder_id'])
+        if not view['workspace'].get('group'):
+            raise ValueError('请在原任务卡选择模型，点击重新提取')
+        if item['state'] in {'staging', 'queued', 'running', 'settling', 'paused'} or item.get('save_pending'):
+            raise ValueError('此任务尚未结束，请等待当前结果')
+        row = dict(source=item['source'], title=item['title'], outputs=['text'],
+                   new_text=True, prefer_subtitles=False)
+        if isinstance(item.get('local_source'), dict) and item['local_source'].get('sha256'):
+            row['expected_source_sha256'] = item['local_source']['sha256']
+        if item.get('stable_key'):
+            row['stable_key'] = item['stable_key']
+        return self.stage([row], name=item['title'], engine=view['engine'],
+                          folder_id=view.get('folder_id'))
+
+    def source(self, bid, index):
+        _, item = self._row(bid, index)
+        if item.get('local_source'):
+            path = Path(item['source'])
+            if not path.is_absolute() or not path.is_file():
+                raise FileNotFoundError('原文件已移动或不存在，请检查录音的保存位置')
+            self.main._reveal(str(path))
+        else:
+            self.main._open_source_url(item['source'])
+
+    def result_stats(self, bid, index):
+        self._row(bid, index)
+        return self._submit('batch_result_stats', dict(batch_id=bid, index=index), lambda counts: counts)
 
     def locate(self, bid, index):
         view, item = self._row(bid, index)
@@ -462,15 +509,21 @@ class WorkspaceBatches(QObject):
         from .. import dialogs
         if selected and action == 'resume':
             action = 'resume_selected'
-        if action in {'start','retry','resume','resume_selected','retry_unknown'}:
+        cloud_upload_consent = False
+        if action in {'start','reextract','retry','resume','resume_selected','retry_unknown'}:
             cloud = view['engine'] in cloud_ids()
-            possible_text = (view.get('needs_cloud_upload', cloud) if chosen is None else any(
-                'text' in i['selection']['outputs'] and (i['assets']['text']['state'] not in {'ready','unknown'}
-                    or action=='retry_unknown' and i['assets']['text']['state']=='unknown') for i in chosen))
+            if action == 'retry_unknown':
+                possible_text = chosen is None or any(i['assets']['text']['state'] == 'unknown' for i in chosen)
+            elif chosen is None:
+                possible_text = view.get('needs_cloud_upload', cloud)
+            else:
+                possible_text = any('text' in i['selection']['outputs'] and (
+                    action == 'reextract' or i['assets']['text']['state'] not in {'ready', 'unknown'}) for i in chosen)
             if cloud and possible_text:
                 if not dialogs.confirm(self.main, '使用云端转录',
-                        '只处理各条作品所选的未完成内容。需要语音识别时音频会上传至所选服务商，并按你的账户计费。是否开始？'):
+                        '本次提取需要语音识别时，音频会上传至所选服务商，并按你的账户计费。是否开始？'):
                     return
+                cloud_upload_consent = True
             if action == 'retry_unknown' and not dialogs.confirm(self.main, '再次上传结果不明项',
                     '这些音频可能已经处理并计费，再次上传可能重复收费。仅在你已核对后继续。'):
                 return
@@ -487,7 +540,8 @@ class WorkspaceBatches(QObject):
                     '本批将移出任务列表，已有文稿和素材保留。正在上传的请求仍可能完成并计费。是否继续？'):
                 return
         args = dict(request_id=uuid4().hex, batch_id=bid, expected_hash=view['plan_hash'], action=action,
-                    network_consent=True, cloud_upload_consent=True, retry_unknown_confirmed=action=='retry_unknown')
+                    network_consent=True, cloud_upload_consent=cloud_upload_consent,
+                    retry_unknown_confirmed=action=='retry_unknown')
         if chosen is None and view.get('visibility_version'):
             args['expected_visibility'] = view['visibility_version']
         if chosen is not None:
@@ -555,18 +609,41 @@ class WorkspaceBatches(QObject):
 
     def result(self, bid, index, key):
         _, item = self._row(bid, index)
-        if key not in {'text','video','cover'}:
+        document_actions = {'text', 'copy', 'export', 'obsidian', 'feishu', 'voice'}
+        if key not in document_actions | {'video', 'cover'}:
             raise ValueError('结果类型无效')
-        asset = item['assets'][key]
-        if asset['state'] != 'ready':
-            raise ValueError('此项还未提取完成')
-        if key == 'text':
-            self.main._view_entry(asset['document_id'])
+        asset = item['assets']['text' if key in document_actions else key]
+        if key in document_actions:
+            document_id = asset.get('document_id') or item.get('document_id')
+            if not document_id:
+                raise ValueError('暂无可查看的文稿')
+            if key == 'text':
+                self.main._view_entry(document_id)
+            elif key == 'copy':
+                from PySide6.QtGui import QGuiApplication
+
+                def copy_document(doc):
+                    QGuiApplication.clipboard().setText(doc['text'])
+                    self._notice('已复制文案')
+                return self._submit('snapshot', dict(document_id=document_id), copy_document)
+            else:
+                workspace = self.main._ensure_page_loaded(2)
+                workspace.native(key, dict(document_id=document_id))
         else:
-            path = Path(asset['path'])
-            if not path.is_file() or path.is_symlink():
-                raise FileNotFoundError('此素材已移动或不可用，原任务记录保留')
-            self.main._reveal(str(path))
+            from ...core.agent_workspace.extraction_batches import media_file_identity
+            if asset['state'] != 'ready':
+                asset = item.get('previous_media', {}).get(key)
+            if not asset:
+                raise ValueError('此项还未提取完成')
+            path = asset['path']
+            identity = media_file_identity(path)
+            previous = asset.get('file_identity')
+            if not identity or previous and identity[:len(previous)] != previous:
+                self._poll_dirty = True
+                self._at = 0
+                self.refresh(force=True)
+                raise ValueError('素材信息已变化，正在重新核对，请更新后再查看')
+            self.main._reveal(path)
 
     def snapshot(self):
         result = []

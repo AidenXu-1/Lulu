@@ -1,5 +1,6 @@
 """Account-scoped pacing and local resource admission, separate from model locks."""
 from contextlib import contextmanager
+import hashlib
 from dataclasses import dataclass
 import math
 import shutil
@@ -116,8 +117,9 @@ class ResourceAdmission:
 
 class RateGate:
     """All live batches for one provider/model share one frequency and in-flight pool."""
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.monotonic, *, endpoint=''):
         self.clock = clock
+        self.endpoint_id = hashlib.sha256(endpoint.encode()).hexdigest() if endpoint else ''
         self.lock = threading.RLock()
         self.next_send = self.blocked_until = 0.
         self.active = 0
@@ -221,12 +223,22 @@ class RateGate:
         with self.lock:
             record.update(sent=True,when=self.clock())
 
+    def has_history_limit(self):
+        with self.lock:
+            return any(p.audio_seconds_per_hour or p.audio_seconds_per_day or p.requests_per_day
+                       for p in self.policies.values())
+
     def seed_audio(self, attempts, wall_clock=time.time):
-        """Rebuild this library's known billable usage, including uncertain calls."""
+        """Restore billable usage and provider-imposed cooldowns after a restart."""
         with self.lock:
             now, wall = self.clock(), wall_clock()
             known = {r.get('attempt_id') for r in self.audio if r.get('attempt_id')}
             for attempt in attempts:
+                if (attempt.get('state') == 'rejected' and attempt.get('kind') == 'rate_limited'
+                        and attempt.get('endpoint_id', '') == self.endpoint_id):
+                    deadline = attempt.get('not_before')
+                    if type(deadline) in {int, float} and math.isfinite(deadline) and deadline > wall:
+                        self.blocked_until = max(self.blocked_until, now + (deadline - wall))
                 seconds, sent = attempt.get('audio_seconds'), attempt.get('sent_at')
                 aid = attempt.get('attempt_id')
                 if (attempt.get('state') not in {'sending','received','unknown'} or not isinstance(aid,str)
@@ -252,6 +264,7 @@ _gates, _lock = {}, threading.RLock()
 
 def shared_gate(provider, model, endpoint=''):
     # Conservative across keys: a second key does not prove a different account.
-    key = (provider, model, endpoint if provider == 'custom_openai' else '')
+    endpoint = endpoint.rstrip('/') if provider == 'custom_openai' else ''
+    key = (provider, model, endpoint)
     with _lock:
-        return _gates.setdefault(key, RateGate())
+        return _gates.setdefault(key, RateGate(endpoint=endpoint))

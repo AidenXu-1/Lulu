@@ -92,6 +92,11 @@ COMMANDS.update({
     'batches.configure': ('WS-85', 'batch_configure', 'local_write'),
     'batches.control': ('WS-86', 'batch_control', 'network_or_local_or_cloud_inference'),
     'documents.trash-system': ('WS-87', 'system_delete', 'local_write'),
+    'comments.prepare': ('WS-88', 'comments_prepare', 'local_write'),
+    'comments.read': ('WS-89', 'comments_read', 'read'),
+    'comments.replies': ('WS-90', 'comments_replies', 'read'),
+    'comments.export': ('WS-91', 'comments_export', 'local_write'),
+    'comments.finish-replies': ('WS-92', 'comments_finish_replies', 'local_write'),
 })
 
 CAPABILITIES=frozenset(item[0] for item in COMMANDS.values())

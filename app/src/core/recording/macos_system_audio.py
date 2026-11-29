@@ -10,10 +10,12 @@ import platform
 import queue
 import shutil
 import subprocess
+import struct
 import sys
 import tempfile
 import threading
 import time
+import wave
 from pathlib import Path
 
 from .audio_tools import _wav_stats
@@ -27,6 +29,7 @@ from .base import (
     RecordingSource,
     RecordingTrack,
     RecordingTrackKind,
+    RecordingUse,
     _noop,
 )
 
@@ -37,9 +40,40 @@ class RecordingBackendError(RuntimeError):
 
 _SWIFT_HELPER = r'''
 import AVFoundation
+import Accelerate
 import CoreMedia
 import Foundation
 import ScreenCaptureKit
+
+// The writer and accumulator share the serial capture queue. Only one peak
+// is retained between display samples, including brief sounds on either channel.
+func recordingPeak(_ sample: CMSampleBuffer) -> Float? {
+    guard let format = sample.formatDescription?.audioStreamBasicDescription,
+          format.mFormatID == kAudioFormatLinearPCM,
+          format.mFormatFlags & kAudioFormatFlagIsBigEndian == 0 else { return nil }
+    return try? sample.withAudioBufferList { buffers, _ -> Float? in
+        var result: Float?
+        for buffer in buffers {
+            guard let data = buffer.mData, buffer.mDataByteSize > 0 else { continue }
+            let bytes = Int(buffer.mDataByteSize)
+            var peak: Float = 0
+            if format.mFormatFlags & kAudioFormatFlagIsFloat != 0 && format.mBitsPerChannel == 32 {
+                guard bytes >= 4 else { continue }
+                vDSP_maxmgv(data.assumingMemoryBound(to: Float.self), 1, &peak, vDSP_Length(bytes / 4))
+            } else if format.mFormatFlags & kAudioFormatFlagIsSignedInteger != 0 && format.mBitsPerChannel == 16 {
+                for value in UnsafeBufferPointer(start: data.assumingMemoryBound(to: Int16.self), count: bytes / 2) {
+                    peak = max(peak, abs(Float(value)) / 32768)
+                }
+            } else if format.mFormatFlags & kAudioFormatFlagIsSignedInteger != 0 && format.mBitsPerChannel == 32 {
+                for value in UnsafeBufferPointer(start: data.assumingMemoryBound(to: Int32.self), count: bytes / 4) {
+                    peak = max(peak, abs(Float(value)) / 2147483648)
+                }
+            } else { continue }
+            if peak.isFinite { result = max(result ?? 0, peak) }
+        }
+        return result
+    }
+}
 
 final class AudioCaptureDelegate: NSObject, SCStreamOutput {
     private let writer: AVAssetWriter
@@ -47,7 +81,16 @@ final class AudioCaptureDelegate: NSObject, SCStreamOutput {
     private var started = false
     private(set) var sampleBufferCount = 0
 
-    init(outputURL: URL) throws {
+    private let metering: Bool
+    private var pendingPeak: Float?
+
+    func takePeak() -> Float? {
+        defer { pendingPeak = nil }
+        return pendingPeak
+    }
+
+    init(outputURL: URL, metering: Bool) throws {
+        self.metering = metering
         writer = try AVAssetWriter(outputURL: outputURL, fileType: .m4a)
         input = AVAssetWriterInput(
             mediaType: .audio,
@@ -70,6 +113,10 @@ final class AudioCaptureDelegate: NSObject, SCStreamOutput {
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .audio else { return }
+        appendAudio(sampleBuffer)
+    }
+
+    func appendAudio(_ sampleBuffer: CMSampleBuffer) {
         guard CMSampleBufferDataIsReady(sampleBuffer) else { return }
 
         if !started {
@@ -87,10 +134,14 @@ final class AudioCaptureDelegate: NSObject, SCStreamOutput {
 
         if input.isReadyForMoreMediaData, input.append(sampleBuffer) {
             sampleBufferCount += 1
+            if metering, let peak = recordingPeak(sampleBuffer) {
+                pendingPeak = max(pendingPeak ?? 0, peak)
+            }
         }
     }
 
     func finish() async throws {
+        guard started else { return }
         input.markAsFinished()
         await withCheckedContinuation { continuation in
             writer.finishWriting {
@@ -149,7 +200,8 @@ struct SystemAudioCapture {
         configuration.sampleRate = 48_000
         configuration.channelCount = 2
 
-        let capture = try AudioCaptureDelegate(outputURL: outputURL)
+        let metering = CommandLine.arguments.dropFirst(4).contains("--meter")
+        let capture = try AudioCaptureDelegate(outputURL: outputURL, metering: metering)
         let stream = SCStream(filter: filter, configuration: configuration, delegate: nil)
         let queue = DispatchQueue(label: "lulu.system-audio-capture")
         try stream.addStreamOutput(capture, type: .audio, sampleHandlerQueue: queue)
@@ -159,11 +211,17 @@ struct SystemAudioCapture {
         fflush(stdout)
 
         let deadline = Date().addingTimeInterval(max(maxSeconds, 1.0))
-        while Date() < deadline {
+        let parent = getppid()
+        let workbench = CommandLine.arguments.contains("--workbench-part")
+        while getppid() == parent && parent != 1 && (workbench || Date() < deadline) {
             if FileManager.default.fileExists(atPath: stopURL.path) {
                 break
             }
-            try await Task.sleep(nanoseconds: 200_000_000)
+            if metering, let peak = queue.sync(execute: { capture.takePeak() }) {
+                print("level=\(peak)")
+                fflush(stdout)
+            }
+            try await Task.sleep(nanoseconds: metering ? 125_000_000 : 200_000_000)
         }
 
         try await stream.stopCapture()
@@ -240,10 +298,18 @@ def ensure_macos_system_audio_helper(progress: ProgressCallback | None = None) -
     return binary_path
 
 
-def _reader_thread(stream, out: "queue.Queue[str]") -> None:
+def _reader_thread(stream, out: "queue.Queue[str]", level_received=None) -> None:
     try:
         for line in iter(stream.readline, ""):
-            out.put(line.rstrip("\n"))
+            if level_received is not None and line.startswith('level='):
+                try:
+                    peak = float(line[6:])
+                except ValueError:
+                    continue
+                if math.isfinite(peak) and peak >= 0:
+                    level_received(peak)
+            else:
+                out.put(line.rstrip("\n"))
     finally:
         try:
             stream.close()
@@ -329,6 +395,19 @@ class MacOSSystemAudioSession:
         self._cancelled = False
         self._capture_started_monotonic: float | None = None
 
+        self._level = (time.monotonic(), 0.0)
+
+    def _receive_level(self, peak):
+        self._level = (time.monotonic(), peak)
+
+    def input_level(self):
+        from .levels import level_step
+        stamp, peak = self._level
+        if time.monotonic() - stamp > 1.5:
+            # A live system stream may receive no buffers while playback is paused.
+            return 0 if self.is_active() else -1
+        return level_step(20 * math.log10(max(peak, 1e-9)))
+
     def _observe_timing(self, line: str) -> None:
         prefix = "capture_started_monotonic="
         if line.startswith(prefix):
@@ -391,27 +470,29 @@ class MacOSSystemAudioSession:
         metadata: dict[str, object] = {"stdout": lines,
             "capture_started_monotonic": self._capture_started_monotonic}
         wav_path = output_path.with_suffix(".analysis.wav")
-        is_silent: bool | None = None
-        duration: float | None = None
         try:
-            decoded = _decode_to_wav(output_path, wav_path)
-        except (OSError, subprocess.TimeoutExpired):
-            decoded = False
-        if decoded:
+            if not _decode_to_wav(output_path, wav_path):
+                raise ValueError("decode failed")
             stats = _wav_stats(wav_path)
-            metadata["analysis"] = stats
-            duration = stats.get("duration")
-            is_silent = stats.get("rms", 0.0) < 80.0 or stats.get("peak", 0.0) < 200.0
+        except (OSError, subprocess.TimeoutExpired, ValueError, wave.Error, EOFError, struct.error) as exc:
+            # Capture already completed. Failure to inspect a user recording
+            # (e.g. a full disk or a slow decoder) does not invalidate its bytes.
+            if self._request.use == RecordingUse.TRANSCRIPTION:
+                raise RecordingBackendError(
+                    f"系统声音录音暂时无法读取，原文件已保留在 {output_path}，可检查后重新导入。"
+                ) from exc
+            self._cleanup_output()
+            raise RecordingBackendError("系统声音录音无法读取，请重新录制。") from exc
+        finally:
+            self._cleanup_stop_file()
             try:
-                wav_path.unlink()
+                wav_path.unlink(missing_ok=True)
             except OSError:
                 pass
-        else:
-            self._cleanup_stop_file()
-            self._cleanup_output()
-            raise RecordingBackendError("系统声音录音无法读取，未加入转录队列。请重新录制。")
+        metadata["analysis"] = stats
+        duration = stats.get("duration")
+        is_silent = stats.get("rms", 0.0) < 80.0 or stats.get("peak", 0.0) < 200.0
         if is_silent is True:
-            self._cleanup_stop_file()
             self._cleanup_output()
             raise RecordingBackendError("没有录到清晰的系统声音,请先播放电脑声音后重试")
 
@@ -425,7 +506,6 @@ class MacOSSystemAudioSession:
             metadata=metadata,
         )
         progress("系统声音录音已保存", 1.0)
-        self._cleanup_stop_file()
         return RecordingResult(
             source=RecordingSource.SYSTEM_AUDIO,
             output_path=output_path,
@@ -435,6 +515,27 @@ class MacOSSystemAudioSession:
             channels=2,
             metadata=metadata,
         )
+
+    def finish_workbench_part(self) -> float | None:
+        """Seal one timeline input. Silence is valid, including a stream with no buffers."""
+        self._stop_file.touch()
+        try:
+            self._process.wait(timeout=12)
+        except subprocess.TimeoutExpired as exc:
+            raise RecordingBackendError("系统声音还在停止，请重试结束录音。") from exc
+        for reader in self._readers:
+            reader.join(timeout=1)
+        self._cleanup_stop_file()
+        if self._process.returncode:
+            raise _capture_failure(self._stderr_queue, "保存")
+        lines = list(self._drain_stdout())
+        for line in lines:
+            self._observe_timing(line)
+        if "sample_buffers=0" in lines:
+            return None
+        if self._capture_started_monotonic is None or not self.request.output_path.is_file():
+            raise RecordingBackendError("系统声音片段缺少时间或文件，已保留本次素材。")
+        return self._capture_started_monotonic
 
     def _cleanup_output(self) -> None:
         for path in (self._request.output_path, self._request.output_path.with_suffix(".analysis.wav")):
@@ -484,21 +585,27 @@ class MacOSSystemAudioBackend:
         except OSError:
             pass
         max_seconds = request.max_duration_seconds or 7200
+        command = [str(helper), str(request.output_path), str(stop_file), str(max_seconds)]
+        if request.use == RecordingUse.TRANSCRIPTION:
+            command.append("--meter")
+        if request.metadata.get("workbench_part") is True:
+            command.append("--workbench-part")
         process = subprocess.Popen(
-            [str(helper), str(request.output_path), str(stop_file), str(max_seconds)],
+            command,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
         stdout_queue: "queue.Queue[str]" = queue.Queue()
         stderr_queue: "queue.Queue[str]" = queue.Queue()
+        session = MacOSSystemAudioSession(request, process, stop_file, stdout_queue, stderr_queue)
         readers = (
-            threading.Thread(target=_reader_thread, args=(process.stdout, stdout_queue), daemon=True),
+            threading.Thread(target=_reader_thread, args=(process.stdout, stdout_queue, session._receive_level), daemon=True),
             threading.Thread(target=_reader_thread, args=(process.stderr, stderr_queue), daemon=True),
         )
+        session._readers = readers
         for reader in readers:
             reader.start()
-        session = MacOSSystemAudioSession(request, process, stop_file, stdout_queue, stderr_queue, readers)
 
         deadline = time.monotonic() + 12
         while time.monotonic() < deadline:
