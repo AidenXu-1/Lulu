@@ -364,6 +364,72 @@ class SaveTests(unittest.TestCase):
         self.selection['operation_id']='two'
         self.assertTrue(self.save(replace(record,like_count=12)).complete)
         self.assertEqual(len(self.rows),1);self.assertEqual(self.rows['rec1']['主题'],'用户分析');self.assertEqual(self.rows['rec1']['收藏'],88)
+
+    def test_single_row_stop_during_lookup_preserves_existing_row_and_allows_retry(self):
+        record = WorkArchiveRecord(source_id='local1', title='原文')
+        self.assertTrue(self.save(record).complete)
+        self.selection['operation_id'] = 'second'
+        stopped = False
+        self.calls.clear()
+        changes = (replace(record, title='新版'), WorkArchiveRecord(source_id='local2', title='后续'))
+
+        def stop_after_lookup(method, path, token, **kwargs):
+            nonlocal stopped
+            response = self.api(method, path, token, **kwargs)
+            if method == 'GET' and path.endswith('/records/rec1'):
+                stopped = True
+            return response
+
+        with patch.object(feishu, '_api', side_effect=stop_after_lookup):
+            result = s.save_records(changes, self.selection, store=self.store, cancelled=lambda: stopped)
+        self.assertEqual((result.row_success, result.row_failed, result.row_unconfirmed, result.row_cancelled),
+                         (0, 0, 0, 2))
+        self.assertEqual([method for method, _, _ in self.calls], ['GET'])
+        self.assertEqual({key: row['视频名称'] for key, row in self.rows.items()}, {'rec1': '原文'})
+        self.assertTrue(self.save(*changes).complete)
+        self.assertEqual({key: row['视频名称'] for key, row in self.rows.items()}, {'rec1': '新版', 'rec2': '后续'})
+
+    def test_single_row_stop_before_dispatch_cancels_copy_without_losing_original(self):
+        record = WorkArchiveRecord(source_id='local1', title='原文')
+        self.assertTrue(self.save(record).complete)
+        self.selection.update(operation_id='copy', repeat_mode='copy')
+        stopped = False
+        write_receipt = self.store.write
+
+        def stop_after_preparing_receipt(key, receipt):
+            nonlocal stopped
+            write_receipt(key, receipt)
+            if receipt['state'] == 'pending':
+                stopped = True
+
+        self.calls.clear()
+        with patch.object(self.store, 'write', side_effect=stop_after_preparing_receipt):
+            result = s.save_records((record,), self.selection, store=self.store, cancelled=lambda: stopped)
+        self.assertEqual(result.row_cancelled, 1)
+        self.assertEqual(self.calls, [])
+        self.selection.update(operation_id='update-after-stop', repeat_mode='update')
+        self.assertTrue(self.save(replace(record, title='新版')).complete)
+        self.assertEqual({key: row['视频名称'] for key, row in self.rows.items()}, {'rec1': '新版'})
+
+    def test_single_row_stop_after_dispatch_keeps_an_uncertain_write_blocked(self):
+        record = WorkArchiveRecord(source_id='local1', title='作品')
+        stopped = False
+
+        def lose_response_after_write(method, path, token, **kwargs):
+            nonlocal stopped
+            response = self.api(method, path, token, **kwargs)
+            if 'batch_create?' in path:
+                stopped = True
+                raise feishu.FeishuTransportError(retryable_not_sent=False, uncertain=True)
+            return response
+
+        with patch.object(feishu, '_api', side_effect=lose_response_after_write):
+            result = s.save_records((record,), self.selection, store=self.store, cancelled=lambda: stopped)
+        self.assertEqual((result.row_unconfirmed, result.row_cancelled), (1, 0))
+        self.calls.clear()
+        self.assertEqual(self.save(record).row_unconfirmed, 1)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(len(self.rows), 1)
     def test_copy_creates_one_then_retry_does_not_duplicate(self):
         record=WorkArchiveRecord(source_id='local1',title='A')
         self.save(record);self.selection.update(operation_id='two',repeat_mode='copy')
@@ -550,6 +616,31 @@ class HomepageBatchTests(unittest.TestCase):
         with patch.object(feishu,'_api',side_effect=cancel):result=self.save()
         self.assertEqual(result.row_cancelled,62);self.assertEqual(len(self.remote),0)
 
+    def test_stopped_batch_copy_keeps_saved_row_ids_for_the_next_update(self):
+        records = self.records[:2]
+        self.assertTrue(self.save(records).complete)
+        self.selection.update(operation_id='copy', repeat_mode='copy', mode='existing')
+        write_receipt = self.store.write
+
+        def stop_after_preparing_receipt(key, receipt):
+            write_receipt(key, receipt)
+            if receipt['state'] == 'pending':
+                self.cancel = True
+
+        self.calls.clear()
+        with patch.object(self.store, 'write', side_effect=stop_after_preparing_receipt):
+            result = self.save(records)
+        self.assertEqual(result.row_cancelled, 2)
+        self.assertEqual(self.calls, [])
+
+        # Another row now shares the source URL. The previous receipt still
+        # identifies the exact row to update without adopting the manual copy.
+        self.remote['manual'] = dict(self.remote['r0'], 标题='手动副本')
+        self.cancel = False
+        self.selection.update(operation_id='update-after-stop', repeat_mode='update')
+        self.assertTrue(self.save(tuple(replace(record, like_count=999) for record in records)).complete)
+        self.assertEqual({key: row['点赞'] for key, row in self.remote.items()}, {'r0': 999, 'r1': 999, 'manual': 0})
+
 
 class DocumentTests(unittest.TestCase):
     def test_long_body_is_not_truncated_and_lists_headings_links(self):
@@ -603,6 +694,179 @@ class SaveBoundaryTests(unittest.TestCase):
         _normalize_feishu_storage(data)
         self.assertEqual(len(data['feishu_table_targets']),2)
         self.assertEqual(data['feishu_table_targets'][0]['field_map']['title']['field_id'],'f')
+
+
+class NewTableStopTests(unittest.TestCase):
+    base_url = 'https://feishu.cn/base/APP'
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.store = s.SaveStore(Path(temporary.name) / 'receipts')
+        self.selection = dict(account_id='account', operation_id='new', mode='new',
+                              format='table', template_id='topic', name='作品库')
+        self.fields = {'primary': field('primary', '默认字段'), 'extra': field('extra', '默认列')}
+        self.records = {'blank': {}}
+        self.table_name = '数据表'
+        self.view_name = '表格'
+        self.writes = []
+        self.stopped = False
+        self.stop_after = ''
+        self.fail_field = False
+        for mock in (patch.object(s, 'account_info', return_value={'account_id':'account'}),
+                     patch.object(feishu, '_user_token', return_value='offline'),
+                     patch.object(feishu, '_api', side_effect=self.api)):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def api(self, method, path, token, **kwargs):
+        path = path.split('?', 1)[0]
+        body = kwargs.get('json', {})
+        if method == 'GET':
+            if path.endswith('/tables'):
+                return {'items': [{'table_id': 'T', 'name': self.table_name}]}
+            if path.endswith('/fields'):
+                return {'items': list(self.fields.values())}
+            if path.endswith('/records'):
+                return {'items': [{'record_id': key, 'fields': value} for key, value in self.records.items()]}
+            if path.endswith('/views'):
+                return {'items': [{'view_id': 'V', 'view_name': self.view_name}]}
+            self.fail(f'Unexpected read: {path}')
+
+        self.assertFalse(self.stopped, f'Write dispatched after Stop: {method} {path}')
+        label = path.rsplit('/', 1)[-1]
+        self.writes.append((method, label))
+        if label == self.stop_after:
+            self.stopped = True
+        if path == '/bitable/v1/apps':
+            return {'app': {'app_token': 'APP', 'url': self.base_url}}
+        if path == '/wiki/v2/spaces/SPACE/nodes':
+            return {'node': {'obj_token': 'APP', 'node_token': 'NODE'}}
+        if label == 'T':
+            self.table_name = body['name']
+        elif method == 'PUT':
+            self.fields[label] = dict(body, field_id=label)
+        elif method == 'DELETE':
+            del self.fields[label]
+        elif label == 'fields':
+            new_id = f'added-{len(self.writes)}'
+            self.fields[new_id] = dict(body, field_id=new_id)
+            if self.fail_field:
+                self.stopped = True
+                raise feishu.FeishuTransportError(retryable_not_sent=False, uncertain=True, message='回执丢失')
+            return {'field': self.fields[new_id]}
+        elif label == 'batch_delete':
+            for record_id in body['records']:
+                del self.records[record_id]
+        elif label == 'batch_create':
+            self.records['work'] = body['records'][0]['fields']
+            return {'records': [{'record_id': 'work'}]}
+        elif label == 'V':
+            self.view_name = body['view_name']
+        else:
+            self.fail(f'Unexpected write: {method} {path}')
+        return {}
+
+    def save(self, *records):
+        return s.save_records(records, self.selection, store=self.store, cancelled=lambda: self.stopped)
+
+    def continue_save(self, *records):
+        self.stop_after = ''
+        self.stopped = False
+        return self.save(*records)
+
+    def test_stop_after_base_creation_keeps_link_and_resumes_same_library(self):
+        self.stop_after = 'apps'
+        stopped = self.save()
+        self.assertFalse(stopped.complete)
+        self.assertTrue(stopped.setup_stopped)
+        self.assertEqual(stopped.url, self.base_url)
+        self.assertEqual(self.writes, [('POST', 'apps')])
+        stopped_again = self.save()
+        self.assertTrue(stopped_again.setup_stopped)
+        self.assertEqual(stopped_again.url, self.base_url)
+        self.assertEqual(self.writes, [('POST', 'apps')])
+        self.assertTrue(self.continue_save().complete)
+        self.assertEqual(self.writes.count(('POST', 'apps')), 1)
+
+    def test_stop_before_creation_leaves_no_library_to_recover(self):
+        self.stopped = True
+        stopped = self.save()
+        self.assertTrue(stopped.setup_stopped)
+        self.assertFalse(stopped.complete)
+        self.assertEqual(stopped.url, '')
+        self.assertEqual(self.writes, [])
+        self.assertTrue(self.continue_save().complete)
+        self.assertEqual(self.writes.count(('POST', 'apps')), 1)
+
+    def test_stop_in_wiki_preserves_the_knowledge_base_link(self):
+        self.selection.update(destination_kind='wiki', space_id='SPACE', node_token='PARENT')
+        self.stop_after = 'nodes'
+        stopped = self.save()
+        self.assertTrue(stopped.setup_stopped)
+        self.assertEqual(stopped.url, 'https://feishu.cn/wiki/NODE')
+        self.assertEqual(self.writes, [('POST', 'nodes')])
+        self.assertTrue(self.continue_save().complete)
+        self.assertEqual(self.writes.count(('POST', 'nodes')), 1)
+
+    def test_stop_after_creation_leaves_selected_work_for_resume(self):
+        self.stop_after = 'apps'
+        work = WorkArchiveRecord(source_id='fixture', title='保留这条作品', transcript_text='正文')
+        stopped = self.save(work)
+        self.assertEqual((stopped.row_success, stopped.row_cancelled), (0, 1))
+        self.assertNotIn('work', self.records)
+        self.assertTrue(self.continue_save(work).complete)
+        self.assertEqual(self.writes.count(('POST', 'batch_create')), 1)
+        self.assertIn('保留这条作品', self.records['work'].values())
+
+    def test_stop_after_column_preserves_completed_setup_steps(self):
+        self.stop_after = 'fields'
+        self.assertTrue(self.save().setup_stopped)
+        original_id = next(key for key in self.fields if key.startswith('added-'))
+        self.assertTrue(self.continue_save().complete)
+        added_names = [value['field_name'] for value in self.fields.values()]
+        self.assertEqual(len(added_names), len(set(added_names)))
+        self.assertIn(original_id, self.fields)
+        for request in (('POST', 'apps'), ('PATCH', 'T'), ('PUT', 'primary'), ('DELETE', 'extra')):
+            self.assertEqual(self.writes.count(request), 1)
+
+    def test_stop_after_blank_cleanup_does_not_rename_view_or_repeat_cleanup(self):
+        self.stop_after = 'batch_delete'
+        self.assertTrue(self.save().setup_stopped)
+        self.assertNotIn(('PATCH', 'V'), self.writes)
+        self.assertTrue(self.continue_save().complete)
+        self.assertEqual(self.writes.count(('POST', 'batch_delete')), 1)
+
+    def test_resume_does_not_overwrite_changes_made_in_feishu(self):
+        self.stop_after = 'apps'
+        self.assertTrue(self.save().setup_stopped)
+        self.fields['extra']['field_name'] = '我自己加的内容'
+        result = self.continue_save()
+        self.assertTrue(result.setup_needs_review)
+        self.assertEqual(result.url, self.base_url)
+        self.assertEqual(self.writes, [('POST', 'apps')])
+
+    def test_resume_does_not_remove_blank_rows_added_by_user(self):
+        self.stop_after = 'fields'
+        self.assertTrue(self.save().setup_stopped)
+        self.records['user-blank'] = {}
+        writes = self.writes.copy()
+        result = self.continue_save()
+        self.assertTrue(result.setup_needs_review)
+        self.assertEqual(result.url, self.base_url)
+        self.assertIn('user-blank', self.records)
+        self.assertEqual(self.writes, writes)
+
+    def test_uncertain_column_write_cannot_be_replayed_after_stop(self):
+        self.fail_field = True
+        stopped = self.save()
+        self.assertTrue(stopped.setup_needs_review)
+        self.assertFalse(stopped.complete)
+        self.assertEqual(stopped.url, self.base_url)
+        writes = self.writes.copy()
+        with self.assertRaisesRegex(ValueError, '上次新建表格尚未确认'):
+            self.continue_save()
+        self.assertEqual(self.writes, writes)
 
 
 class DocumentWriteTests(unittest.TestCase):

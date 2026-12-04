@@ -13,6 +13,17 @@ from .contracts import LiveError
 
 _NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
 _SESSION = {'sessionid', 'sessionid_ss'}
+_BROWSER_LOGIN_FAILURES = {
+    'profile_busy': '抖音专用浏览器正在使用。请结束主页采集或评论采集后重试。',
+    'profile_in_use': '抖音专用浏览器正在使用。请结束主页采集或评论采集后重试。',
+    'browser_port_busy': '专用浏览器的本机连接被占用。请结束其他 Lulu 采集或登录后重试。',
+    'dependency_unavailable': '浏览器组件未就绪，请重新打开 Lulu 后重试。',
+    'browser_missing': '找不到可用的专用浏览器。请安装 Chrome 或 Edge，或在「主页采集」的「浏览器与登录」中检查所选浏览器。',
+    'browser_unverified': '未能验证 Chrome。请更新或修复 Chrome，或在「主页采集」的「浏览器与登录」中选择 Edge。',
+    'browser_launch_timeout': '等待专用浏览器连接超时。请关闭本次弹出的窗口后重试。',
+    'launchservices_environment_blocked': 'macOS 暂时无法打开专用浏览器。请确认所选浏览器能正常打开，再重试。',
+    'launchservices_submit_failed': 'macOS 未能启动所选浏览器。请确认浏览器能正常打开，再重试。',
+}
 
 
 def cookie_header(cookies, now=None):
@@ -72,22 +83,17 @@ def login_cookie(app_data, *, is_cancelled=lambda: False, progress=lambda text: 
                 time.sleep(.1)
         if is_cancelled():
             return ''
-        raise LiveError('登录等待已结束，原登录信息保留；需要时可重新登录')
+        raise LiveError('登录等待已结束，原登录信息保留。需要时可重新登录。')
     except BrowserShellError as exc:
-        if exc.code == 'profile_busy':
-            raise LiveError('抖音专用浏览器正在使用，请结束主页采集后重试') from None
-        if exc.code == 'dependency_unavailable':
-            raise LiveError('浏览器组件未就绪，请重新打开 Lulu 后重试') from None
-        message = {'browser_missing': '请先安装 Google Chrome，或手动填写 Cookie。',
-                   'browser_unverified': 'Chrome 当前无法用于登录，请更新或修复 Chrome，或手动填写 Cookie。'}.get(exc.code,
-                   '登录窗口未能打开，请重试或手动填写 Cookie；原登录信息保留')
+        message = _BROWSER_LOGIN_FAILURES.get(
+            exc.code, '专用浏览器未能打开。请确认所选浏览器能正常打开，再重试。原登录信息保留。')
         raise LiveError(message) from None
     except LiveError:
         raise
     except Exception:
         if is_cancelled():
             return ''
-        raise LiveError('浏览器登录未完成，原登录信息保留；请重试或使用高级方式') from None
+        raise LiveError('浏览器登录未完成。请重试，原登录信息保留。') from None
     finally:
         if page is not None:
             try:

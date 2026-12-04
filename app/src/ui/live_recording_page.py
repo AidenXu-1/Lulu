@@ -332,10 +332,12 @@ class FilterButton(ConsumerSelect):
 
 class LiveRecordingPage(QWidget):
     login_state_changed = Signal()
-    def __init__(self, controller, *, transcribe, parent=None, collection_busy=None, needs_attention=None):
+    def __init__(self, controller, *, transcribe, parent=None, collection_busy=None, needs_attention=None,
+                 login_browser_path=None):
         super().__init__(parent)
         self.controller, self.transcribe = controller, transcribe
         self.collection_busy = collection_busy or (lambda: False)
+        self._login_browser_path = login_browser_path or (lambda: None)
         self.setObjectName('liveRecordingPage')
         self.pages = {'hosts': 1, 'recordings': 1}
         self.tab = 'hosts'
@@ -908,7 +910,7 @@ class LiveRecordingPage(QWidget):
             return
         if not self.browser_login.isEnabled() or self._access_busy():
             return
-        self._start_browser_login()
+        self._start_browser_login(browser_path=self._login_browser_path())
 
     def collection_account_status(self):
         label, _ = self.login_state()

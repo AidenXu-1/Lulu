@@ -143,6 +143,7 @@ def save_rows(records, target, fields, account, selection, store, result, cancel
                 result.row_cancelled += len(chunk)
                 continue
             progress(f'正在批量存入 {len(chunk)} 条作品…')
+            token = feishu._user_token()
             client_token = str(uuid4())
             rows = []
             # Persist pending for the entire request BEFORE sending any bytes.
@@ -159,13 +160,12 @@ def save_rows(records, target, fields, account, selection, store, result, cancel
                 rows.append(row)
             if cancelled():
                 for plan in chunk:
-                    plan['receipt']['state'] = 'failed'
-                    store.write(plan['key'], plan['receipt'])
+                    store.write(plan['key'], plan['old'])
                 result.row_cancelled += len(chunk)
                 continue
             try:
                 response = feishu._api('POST', f"/bitable/v1/apps/{target['app_token']}/tables/{target['table_id']}/records/batch_{action}?client_token={client_token}",
-                    feishu._user_token(), json={'records': rows})
+                    token, json={'records': rows})
                 returned = response.get('records') or []
                 ids = [r.get('record_id') for r in returned if isinstance(r, dict)]
                 if len(returned) != len(chunk) or len(ids) != len(chunk) or any(not isinstance(r, str) or not r for r in ids) or len(set(ids)) != len(ids):

@@ -86,6 +86,73 @@ class CommentPageTests(unittest.TestCase):
         self.assertFalse(result["rows"][0]["thread_complete"])
         self.assertFalse(result["repliesComplete"])
 
+    def test_replies_continue_after_an_empty_or_preview_only_page(self):
+        from collections import deque
+        from itertools import count
+
+        preview = dict(cid="11", reply_id="1", text="预览回复")
+        final = dict(cid="12", reply_id="1", text="下一页回复")
+
+        def packet(rows, *, cursor=0, next_cursor=None, is_reply=False):
+            route = "list/reply" if is_reply else "list"
+            url = f"https://www.douyin.com/aweme/v1/web/comment/{route}/?aweme_id={WORK}&cursor={cursor}"
+            if is_reply:
+                url += "&comment_id=1"
+            return SimpleNamespace(url=url, response=SimpleNamespace(status=200, body=dict(
+                status_code=0, has_more=int(next_cursor is not None), cursor=next_cursor,
+                comments=rows, total=2 if is_reply else 1,
+            )))
+
+        scenarios = (("preview", [preview], False, True, 0), ("late", [], True, True, 0),
+                     ("replayed", [preview], False, False, 0), ("long first pass", [preview], False, True, 90),
+                     ("endless cursors", [preview], False, False, 0))
+        for case, initial, delayed, next_page, leading_scrolls in scenarios:
+            with self.subTest(case=case):
+                session = MagicMock()
+                browser = session.__enter__.return_value
+                browser.url, browser.title = URL, "作品"
+                first = packet(initial, next_cursor=1, is_reply=True)
+                last = packet([preview, final], cursor=1, is_reply=True) if next_page else first
+                packets = deque([packet([dict(root(1, replies=2), reply_comment=[preview])])])
+                responses = iter((first, last))
+                clicked_in_pass = False
+                passes = 0
+
+                def act(script, action, **kwargs):
+                    nonlocal clicked_in_pass, passes, leading_scrolls
+                    if action == "rewind":
+                        passes += 1
+                        clicked_in_pass = False
+                        return "ready"
+                    if leading_scrolls:
+                        leading_scrolls -= 1
+                        return "scrolled"
+                    if clicked_in_pass:
+                        return "end"
+                    clicked_in_pass = True
+                    if case == "endless cursors":
+                        response = packet([preview], cursor=passes - 1, next_cursor=passes, is_reply=True)
+                    else:
+                        response = next(responses, None)
+                    if response is not None:
+                        if delayed and passes == 1:
+                            packets.extend([None] * 20)
+                        packets.append(response)
+                    return "expanded"
+
+                browser.run_js.side_effect = act
+                browser.listen.wait.side_effect = lambda **kw: packets.popleft() if packets else None
+                with patch("src.core.collect.douyin_comments.open_douyin_session", return_value=session), \
+                        patch("src.core.collect.douyin_comments.time.monotonic", side_effect=count(0, .08)):
+                    result = collect_comments(URL)
+                self.assertEqual(result["repliesComplete"], next_page)
+                self.assertEqual([item["id"] for item in result["rows"][0]["thread"]],
+                                 ["11", "12"] if next_page else ["11"])
+                if case == "endless cursors":
+                    self.assertLessEqual(passes, 5)
+                else:
+                    self.assertEqual(passes, 2)
+
     def test_login_during_replies_preserves_reason_and_verified_threads(self):
         session = MagicMock()
         browser = session.__enter__.return_value

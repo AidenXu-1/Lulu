@@ -132,14 +132,19 @@ def _cdp_chrome_major(value: object) -> int | None:
         return None
 
 
-def _system_chrome() -> ChromeInstallation | None:
-    """只读标准 Google Chrome bundle 元数据，不自动下载或启动。"""
+def _system_chrome(executable: Path | None = None) -> ChromeInstallation | None:
+    """只读 Chrome 应用信息和签名。缺省值继续使用小红书的标准路径。"""
+    if executable is None:
+        executable, bundle, info = _CHROME_EXECUTABLE, _CHROME_APP, _CHROME_INFO
+    else:
+        bundle = executable.parents[2]
+        info = bundle / "Contents/Info.plist"
     try:
-        with _CHROME_INFO.open("rb") as stream:
+        with info.open("rb") as stream:
             payload = plistlib.load(stream)
     except (FileNotFoundError, OSError, ValueError):
         return None
-    if not _CHROME_EXECUTABLE.is_file():
+    if not isinstance(payload, dict) or not executable.is_file():
         return None
     bundle_identifier = payload.get("CFBundleIdentifier")
     if not isinstance(bundle_identifier, str):
@@ -156,7 +161,7 @@ def _system_chrome() -> ChromeInstallation | None:
                 "--verify",
                 "--deep",
                 "--strict",
-                str(_CHROME_APP),
+                str(bundle),
             ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -169,7 +174,7 @@ def _system_chrome() -> ChromeInstallation | None:
                 "/usr/bin/codesign",
                 "-dv",
                 "--verbose=4",
-                str(_CHROME_APP),
+                str(bundle),
             ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -189,10 +194,10 @@ def _system_chrome() -> ChromeInstallation | None:
             and team_identifier == _GOOGLE_CHROME_TEAM_ID
         )
     return ChromeInstallation(
-        _CHROME_EXECUTABLE,
+        executable,
         version,
         bundle_identifier=bundle_identifier,
-        app_bundle=_CHROME_APP,
+        app_bundle=bundle,
         team_identifier=team_identifier,
         signature_valid=signature_valid,
     )

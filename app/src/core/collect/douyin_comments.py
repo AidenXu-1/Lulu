@@ -9,6 +9,8 @@ from zoneinfo import ZoneInfo
 from .comment_pages import CommentPages, CommentReadError, RankingError, single_work_url, work_id
 from .douyin_browser import open_douyin_session
 
+_PAGE_ONLY_PROGRESS_SECONDS = 30
+
 # The only page actions are opening the comment panel, scrolling it, and expanding replies.
 _PANEL = r"""
 const action = arguments[0];
@@ -120,35 +122,44 @@ def _read_roots(browser, pages, progress, cancelled):
 
 
 def _read_replies(browser, pages, progress, cancelled, finish_replies):
-    if pages.replies_complete():
-        return
+    observed = pages.reply_progress
+    page_only_until = None
     while not finish_replies() and not pages.replies_complete():
         _check_cancel(cancelled)
         _act(browser, pages.work, "rewind")
-        pass_start = len(pages.reply_owner)
-        count = pass_start
+        pass_start = observed
         attempts_left = len(pages.rows) + pages.reply_target
         while not finish_replies() and not pages.replies_complete():
             _check_cancel(cancelled)
             state = _act(browser, pages.work, "expand")
+            reached_end = state not in ("expanded", "scrolled")
             if state == "expanded":
                 attempts_left -= 1
-            elif state != "scrolled":
+            if reached_end:
                 # Replies may arrive after a button disappears. Keep cancel and
                 # early finish responsive while allowing a late page to settle.
                 until = time.monotonic() + 10
                 while (not finish_replies() and not pages.replies_complete()
-                       and len(pages.reply_owner) == count and time.monotonic() < until):
+                       and pages.reply_progress == observed and time.monotonic() < until):
                     _drain(browser, pages, .3, cancelled)
+            else:
+                _drain(browser, pages, 1 if state == "expanded" else .45, cancelled)
+            current = pages.reply_progress
+            if current[0] > observed[0]:
+                progress(f"正在读取回复 · {current[0]} 条")
+            observed = current
+            if reached_end or attempts_left <= 0:
                 break
-            _drain(browser, pages, 1 if state == "expanded" else .45, cancelled)
-            if len(pages.reply_owner) != count:
-                count = len(pages.reply_owner)
-                progress(f"正在读取回复 · {count} 条")
-            if attempts_left <= 0:
-                break
-        # Another pass can expose a continuation or a button moved by a redraw.
-        if len(pages.reply_owner) == pass_start:
+        # A new detail page can expose the continuation without adding reply IDs.
+        if observed == pass_start:
+            break
+        # A first pass may take time to reach the relevant thread. Bound only
+        # repeated passes with new cursors that never produce any more replies.
+        if observed[0] > pass_start[0]:
+            page_only_until = None
+        elif page_only_until is None:
+            page_only_until = time.monotonic() + _PAGE_ONLY_PROGRESS_SECONDS
+        elif time.monotonic() >= page_only_until:
             break
 
 

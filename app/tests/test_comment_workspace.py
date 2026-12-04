@@ -480,6 +480,25 @@ class CommentWorkspaceTests(unittest.TestCase):
             self.assertIn("0 条", label)
             self.assertTrue(js("document.querySelector('#include-replies').disabled"))
 
+    def test_live_login_uses_browser_selected_in_homepage(self):
+        controller = self.main.live_controller
+        choices = [("Chrome", "/fixture/Chrome"), ("Edge", "/fixture/Edge")]
+        with patch.object(controller, "call"), \
+                patch("src.ui.approved_collection._detect_browsers", return_value=choices):
+            self.main._switch_page(5)
+            home = self.main.collection_page
+            home._browser(lambda *args, **kwargs: None, name="Edge")
+            controller.connected = True
+            self.main._switch_page(9)
+            live = self.main.live_recording_page
+            try:
+                with patch.object(live, "_start_browser_login") as start:
+                    live._settings("login")
+                    live.browser_login.click()
+                    start.assert_called_once_with(browser_path="/fixture/Edge")
+            finally:
+                live.credentials.reject()
+
     def test_login_is_shared_with_homepage_and_keeps_the_work(self):
         controller = self.main.live_controller
         with patch.object(controller, "call"), patch("src.ui.comment_collection.collect_comments", return_value=snapshot()) as read:

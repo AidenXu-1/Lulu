@@ -111,20 +111,19 @@ def create_page(options, page_factory):
     from DrissionPage._functions.browser import get_launch_args, set_prefs, set_flags
 
     executable = Path(options.browser_path).expanduser()
-    if not executable.is_absolute() or executable == system._CHROME_EXECUTABLE:
-        installation = system._system_chrome()
-        if installation is None:
-            raise ChromeLaunchError('browser_missing', '请先安装 Google Chrome，或手动填写 Cookie。')
-        if not installation.signature_valid:
-            raise ChromeLaunchError('browser_unverified', 'Chrome 当前无法用于登录，请更新或修复 Chrome，或手动填写 Cookie。')
-        executable = installation.executable
+    if not executable.is_absolute():
+        executable = system._CHROME_EXECUTABLE
+    if executable.parent.name != "MacOS" or executable.parent.parent.name != "Contents":
+        raise ChromeLaunchError("browser_missing", "请选择系统应用程序内的浏览器。")
+    bundle = executable.parents[2]
+    if not executable.is_file() or not bundle.is_dir():
+        raise ChromeLaunchError("browser_missing", "所选浏览器已移除。")
+    if executable.name == system._CHROME_EXECUTABLE.name:
+        installation = system._system_chrome(None if executable == system._CHROME_EXECUTABLE else executable)
+        if installation is None or not installation.signature_valid or installation.bundle_identifier != "com.google.Chrome":
+            raise ChromeLaunchError("browser_unverified", "未能验证 Chrome。")
     else:
-        # Accept the existing explicitly selected browser, but only app bundles.
-        if executable.parent.name != "MacOS" or executable.parent.parent.name != "Contents":
-            raise RuntimeError("请选择应用程序内的浏览器，无法通过 macOS 启动此路径。")
-        installation = system.ChromeInstallation(executable, "", app_bundle=executable.parents[2])
-    if not executable.is_file() or not installation.app_bundle.is_dir():
-        raise RuntimeError("浏览器应用不存在。")
+        installation = system.ChromeInstallation(executable, "", app_bundle=bundle)
     profile = Path(options.user_data_path).absolute()
     host, raw_port = options.address.rsplit(":", 1)
     if host not in ("localhost", "127.0.0.1"):
@@ -162,7 +161,7 @@ def create_page(options, page_factory):
                     options.existing_only(True)
                     return _OwnedPage(page_factory(options), process, ticket)
             time.sleep(.1)
-        raise RuntimeError("专用浏览器启动超时。")
+        raise ChromeLaunchError("browser_launch_timeout", "专用浏览器启动超时。")
     except BaseException:
         if process is not None:
             _stop_owned(process)

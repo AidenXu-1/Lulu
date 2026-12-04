@@ -1405,6 +1405,13 @@ class MainWindow(QWidget):
         lay.addStretch(1)
         return page
 
+    def _douyin_browser_path(self) -> str | None:
+        if self.collection_page is not None:
+            return self.collection_page._browser_path
+        from ..core.collect.browser_shell import detected_browsers
+
+        return detected_browsers()[0][1]
+
     def _ensure_page_loaded(self, index: int) -> QWidget:
         if index in {3, 7}:
             index = 2
@@ -1500,15 +1507,9 @@ class MainWindow(QWidget):
             widget.records_changed.connect(self._refresh_recent_comment_records)
         elif index == COMMENT_COLLECTION_PAGE:
             from .comment_collection import CommentCollectionPage
-            from .collection_page import _detect_browsers
-
-            def browser_path():
-                if self.collection_page is not None:
-                    return self.collection_page._browser_path
-                return _detect_browsers()[0][1]
 
             live = self._ensure_page_loaded(LIVE_RECORDING_PAGE)
-            self.comment_page = widget = CommentCollectionPage(browser_path, live, self)
+            self.comment_page = widget = CommentCollectionPage(self._douyin_browser_path, live, self)
             widget.record_requested.connect(self._open_comment_record)
             widget.record_warmed.connect(self._warm_comment_record)
             widget.records_changed.connect(self._comment_collection_records_changed)
@@ -1528,7 +1529,7 @@ class MainWindow(QWidget):
                 needs_attention=lambda: self.completion_feedback.needs_attention(
                     app_is_active=bool(getattr(self, "_window_is_active", True))
                 ),
-                collection_busy=collection_busy)
+                collection_busy=collection_busy, login_browser_path=self._douyin_browser_path)
             self.live_recording_page = widget
         elif index == 8:
             return self.stack.widget(0)

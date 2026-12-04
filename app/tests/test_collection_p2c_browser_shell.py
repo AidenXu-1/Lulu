@@ -150,6 +150,19 @@ class BrowserShellTests(unittest.TestCase):
         with self._shell().open(BrowserLaunchSpec("douyin")):
             pass
 
+    def test_default_douyin_login_uses_supported_browser_without_chrome(self):
+        edge = "/fixture/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+        with patch("core.collect.browser_shell.detected_browsers", return_value=[("Edge", edge)]):
+            with self._shell().open(BrowserLaunchSpec("douyin")) as session:
+                self.assertEqual(session.options.browser_path, edge)
+
+    def test_login_browser_detection_does_not_change_other_browser_profiles(self):
+        with patch("core.collect.browser_shell.detected_browsers", side_effect=AssertionError("unexpected discovery")):
+            for platform, profile in (("xiaohongshu", "default"), ("douyin", "public-fixture")):
+                with self.subTest(platform=platform, profile=profile):
+                    with self._shell().open(BrowserLaunchSpec(platform, profile_id=profile)) as session:
+                        self.assertIsNone(session.options.browser_path)
+
 
 if __name__ == "__main__":
     unittest.main()

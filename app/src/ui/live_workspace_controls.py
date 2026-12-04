@@ -239,7 +239,7 @@ class WorkspaceDialog(QDialog):
         self._fit()
         self.raise_()
         super().showEvent(event)
-        QTimer.singleShot(0, self._fit)
+        QTimer.singleShot(0, self, self._fit)
         self.close_button.setFocus()
 
     def hideEvent(self, event):

@@ -1,9 +1,9 @@
 {
   "schema": 2,
-  "version": "4.4.1",
-  "build": "20261129.9",
-  "product_release": "v4.4.1",
-  "base_public_revision": "bc3fcf36e711e6aa705696b3e59b1738daf9ceeb",
+  "version": "4.4.2",
+  "build": "20261205.1",
+  "product_release": "v4.4.2",
+  "base_public_revision": "9aa9c0089625dc1f3fc7c0c79a2ea9bb97db109f",
   "files": [
     {
       "path": ".gitignore",
@@ -14,7 +14,7 @@
     {
       "path": "BUILDING.md",
       "size": 4555,
-      "sha256": "2d1d4240b517b471b5f644e0ae4546c259f4b276ecf2f1472083fc25e1a4af21",
+      "sha256": "877e61003f3964a16fec5b696d81a468a1c6a4a6b6655b10c7a47e72f6c693d3",
       "mode": "100644"
     },
     {
@@ -25,8 +25,8 @@
     },
     {
       "path": "README.md",
-      "size": 4843,
-      "sha256": "949a9128f62a1439a3fb741c96f5d4d5d5af8aa9bea2a061bfeb342ea987a3a1",
+      "size": 4709,
+      "sha256": "cd8c136b2b21768ef58197c20919b03a64812a3682108443f9fef08aa45df945",
       "mode": "100644"
     },
     {
@@ -44,7 +44,7 @@
     {
       "path": "agent-skill/README.md",
       "size": 7233,
-      "sha256": "330639a7a9088b1b0e9b9e0ea96cfe349210f37ca0b4b224e49044fd61ff46f7",
+      "sha256": "3c67256e4e647a4f90bb16b7e2a4ce7b6a6b06ff8584bf2e20dac3b2fe262c68",
       "mode": "100644"
     },
     {
@@ -122,7 +122,7 @@
     {
       "path": "app/README.md",
       "size": 1646,
-      "sha256": "7ab9b6dc2e89a55e34fc267619871bcb80512a12eb01cf6d4731985da8658c89",
+      "sha256": "7e71e6f77b3dabaf4a4afa6127d01bdbb654cff1249d1a52a751981ee5d3b55d",
       "mode": "100644"
     },
     {
@@ -367,8 +367,8 @@
     },
     {
       "path": "app/packaging/product_capability_gate.py",
-      "size": 212104,
-      "sha256": "e9b293247895c78d50390d43ee86cf655d03a0c06bc3d0e17d941d4e89d3a62c",
+      "size": 214668,
+      "sha256": "dd45a7e22bcd214aafd0963b51aec44ec48a90ac6f22b02168855720230713f7",
       "mode": "100755"
     },
     {
@@ -1351,8 +1351,8 @@
     },
     {
       "path": "app/src/core/collect/adapters/douyin.py",
-      "size": 14032,
-      "sha256": "c973ce5dc4e0b0ccf8b52bd39f0ce834eac3a71772f6e200733d9ea0d425e516",
+      "size": 14209,
+      "sha256": "0477aa372559ec316d2d3374f22774291e8d8dcb62ea032f76d665a22845ecc9",
       "mode": "100644"
     },
     {
@@ -1375,8 +1375,8 @@
     },
     {
       "path": "app/src/core/collect/browser_shell.py",
-      "size": 11433,
-      "sha256": "8d65f07990d6583a030ff52b9a8fccfaf5d500c5f5dc7bebd3ddd3d92ae016cf",
+      "size": 12358,
+      "sha256": "bf406a1dcffaf53244965a3e341b158abe5cab647b3f76917d6ec63e4ab45fd0",
       "mode": "100644"
     },
     {
@@ -1393,8 +1393,8 @@
     },
     {
       "path": "app/src/core/collect/comment_pages.py",
-      "size": 12569,
-      "sha256": "5d0401825a29433e099a35fe50e95dcfd82ccc97fdaa924259d25c807f469e8f",
+      "size": 12848,
+      "sha256": "ea2994b689a89b485efcef70be02917d0a49cac5fba55a364b18dae3b1205f07",
       "mode": "100644"
     },
     {
@@ -1423,8 +1423,8 @@
     },
     {
       "path": "app/src/core/collect/douyin_comments.py",
-      "size": 9340,
-      "sha256": "a08e2dee75ff04403ab21b25db27540bd28df7fee8ecc4325cf9ab941c78cd64",
+      "size": 9847,
+      "sha256": "cfe3bb1e848bf3e7cb30d9c43033087e58a1b77503a22aedae71b95f3848c692",
       "mode": "100644"
     },
     {
@@ -1459,8 +1459,8 @@
     },
     {
       "path": "app/src/core/collect/macos_browser.py",
-      "size": 7130,
-      "sha256": "4cc028d9130c7c4987df9ed448b9ff3120dbe0e0ae1ec69d97891044f8c67a4c",
+      "size": 7042,
+      "sha256": "e99eb724ed8f1a242c156a858a109096893a3a81bdf78c1bcf55479b148c96a6",
       "mode": "100644"
     },
     {
@@ -1525,8 +1525,8 @@
     },
     {
       "path": "app/src/core/collect/xhs_browser.py",
-      "size": 35962,
-      "sha256": "d32c914dffb8f4f4f667e9a3e2e23df880f833c66d25630b0c0448b17ca04398",
+      "size": 36202,
+      "sha256": "f101cfc78dd2154c6833dc81c65eab0c7326fa70f1f1815ae22cc0be3501b859",
       "mode": "100644"
     },
     {
@@ -1711,8 +1711,8 @@
     },
     {
       "path": "app/src/core/feishu.py",
-      "size": 113638,
-      "sha256": "1dd3faa193b1ded2f069f3516a40b9b703a2b7ce23f1206b9812fcb2752b7e09",
+      "size": 117487,
+      "sha256": "3d93181f09b4dd1a5cf8be1cc24013303944fb18512c6d57c94603cc4df1f904",
       "mode": "100644"
     },
     {
@@ -1729,14 +1729,14 @@
     },
     {
       "path": "app/src/core/feishu_save.py",
-      "size": 23958,
-      "sha256": "275772a7d2468c85b69fb45d2bd14c662ee68baf2632f753ee2cd677fef0dde9",
+      "size": 26741,
+      "sha256": "e9e0010c864900790bb08f7fb11ee9aa9ef8428bb8dddcec9c95d3f31c3614c2",
       "mode": "100644"
     },
     {
       "path": "app/src/core/feishu_save_batch.py",
-      "size": 11213,
-      "sha256": "bcaef9bf767025949d1ede21e06b430138bb2f620e3e95a273f4bcfe7f3c44c9",
+      "size": 11179,
+      "sha256": "cb66481fa2a22818434b9bbf348a5c4e53cc2808306b65e50c1fd5d4572107b4",
       "mode": "100644"
     },
     {
@@ -1909,8 +1909,8 @@
     },
     {
       "path": "app/src/core/live_recording/browser_login.py",
-      "size": 4402,
-      "sha256": "73d3ce4237986de205a705d6980cfe271e469e0c1f578e6676db441a5809714e",
+      "size": 5082,
+      "sha256": "b141a91991d9ccc2a4c2567a9889cb53bf96cef19fe209ad240e17db1e4074a2",
       "mode": "100644"
     },
     {
@@ -2749,8 +2749,8 @@
     },
     {
       "path": "app/src/ui/approved_collection.py",
-      "size": 32807,
-      "sha256": "06ee70dc7e51886da19f7849da967420404e890ccaee839963ceb917e954976a",
+      "size": 33147,
+      "sha256": "47e99b9c86b2d0c23d73ee763544d433d5c51a4887b17b0b4c052860555b5760",
       "mode": "100644"
     },
     {
@@ -2809,8 +2809,8 @@
     },
     {
       "path": "app/src/ui/assets/approved_workspaces/collection/feishu.js",
-      "size": 8402,
-      "sha256": "172793e2a427e45373f70de7f79570d53f7338750cec23ae72fb1b338293b46f",
+      "size": 8389,
+      "sha256": "7f277c8f703c8b1bb92a3a36371eec67e894128d984f830f62c2b4bc01f10366",
       "mode": "100644"
     },
     {
@@ -3487,8 +3487,8 @@
     },
     {
       "path": "app/src/ui/feishu_save_dialog.py",
-      "size": 20273,
-      "sha256": "36bbf5f0ba8085434579a87f77c5cd8a4b5bf0828b049dd178b6286824d761a8",
+      "size": 21050,
+      "sha256": "6dca3d9bf73f381c021c54053e4bf5391b9ff590b4c2dea5bc4fce3e2ec73179",
       "mode": "100644"
     },
     {
@@ -3571,14 +3571,14 @@
     },
     {
       "path": "app/src/ui/live_recording_page.py",
-      "size": 91456,
-      "sha256": "98f06eab916cb31562c9645df4e7515ba4b1ed4eb2a38c6de2ce8a8938f4f0c7",
+      "size": 91609,
+      "sha256": "f1f62a48853cad68499801f86729b2f6cc4050e473a816ed12ee59380e8f6f67",
       "mode": "100644"
     },
     {
       "path": "app/src/ui/live_workspace_controls.py",
-      "size": 13445,
-      "sha256": "16907b278c7cdcda9bff7ed1507a354f33c007ab0be90bf33d0caedc7f676ed1",
+      "size": 13451,
+      "sha256": "7a299e8bf6a8fa07b4e2abc646fa72beececc492fbef873d6660b6a78a222237",
       "mode": "100644"
     },
     {
@@ -3607,8 +3607,8 @@
     },
     {
       "path": "app/src/ui/main_window.py",
-      "size": 210760,
-      "sha256": "1ccdcf214c837b6294b38eddd59863d58c22f4a929e4abaf39028c2f3b7174fd",
+      "size": 210824,
+      "sha256": "05175bfba8135263471a7bcde7dc9f6f972bf67b9aaa112fb28f2439160a33c8",
       "mode": "100644"
     },
     {
@@ -3920,7 +3920,7 @@
     {
       "path": "app/src/version.py",
       "size": 2988,
-      "sha256": "c75107774e1dd3d81f5ee6f0c4ed51730d06e6be1e6fae82cef752cd000ec5e6",
+      "sha256": "db040ce4c1473534d8656035bcb6ad704ae1f6a681969664c45dddcfe41c684b",
       "mode": "100644"
     },
     {
@@ -4273,8 +4273,8 @@
     },
     {
       "path": "app/tests/test_collection_p2c_browser_shell.py",
-      "size": 4713,
-      "sha256": "a4ae076a2a8c880fb2f6d08827a4b757f22634e6c71c669ade7c66cf7da1209a",
+      "size": 5662,
+      "sha256": "20dcf95842c98dd583edfa5629787bfdd735c6e442bef21bd0eb5345d097d6b6",
       "mode": "100644"
     },
     {
@@ -4297,8 +4297,8 @@
     },
     {
       "path": "app/tests/test_comment_collection.py",
-      "size": 14700,
-      "sha256": "dacc3ab0c45712c57ad59ab144c9bd4f25131c5e4b3061d0a0f0f0a4572d0610",
+      "size": 18300,
+      "sha256": "021d6bb10875784b7ea3e6fa6795e2febbec92b9a28a7d251b44ad5a20771131",
       "mode": "100644"
     },
     {
@@ -4309,8 +4309,8 @@
     },
     {
       "path": "app/tests/test_comment_workspace.py",
-      "size": 75104,
-      "sha256": "3cdc7b3790bf0bd02e44274296ce037bf5e1c0ff96647239df7ca7c6935f31b3",
+      "size": 76039,
+      "sha256": "6c2f74f2bf902bea9bf624f8c8fc527d578015ff0f058fbd6c64aeb2b5a8ae86",
       "mode": "100644"
     },
     {
@@ -4549,14 +4549,14 @@
     },
     {
       "path": "app/tests/test_feishu_unified_save.py",
-      "size": 46251,
-      "sha256": "ac457495bce05a415db8dc1f370e795f1f19a477314c74b8e90817f14ae24a23",
+      "size": 59225,
+      "sha256": "8334f1953dcfe65114e820ff7b7308ab5d6d5789af145c7eb64d8a636b9055b7",
       "mode": "100644"
     },
     {
       "path": "app/tests/test_feishu_unified_ui.py",
-      "size": 7232,
-      "sha256": "e5f167777e254666adcfcc2da971e0ef3291d4e1dc06d6270af6ab9104be8de2",
+      "size": 31705,
+      "sha256": "c4460c7386ef02bda702040c643c4e8540efa5571b8ed49219a8f78dcad874bc",
       "mode": "100644"
     },
     {
@@ -4789,8 +4789,8 @@
     },
     {
       "path": "app/tests/test_live_browser_login.py",
-      "size": 5609,
-      "sha256": "7e088bd0e01a78f4cf246b4644f4de44f13b2760e17f67a980f2efa485cb964b",
+      "size": 6108,
+      "sha256": "cf67ef92222f0b930068abfba13bc4d9eb43d9c1f0bfae9842f34f6155d8bb63",
       "mode": "100644"
     },
     {
@@ -4933,8 +4933,8 @@
     },
     {
       "path": "app/tests/test_macos_browser_launch.py",
-      "size": 6229,
-      "sha256": "6ce829a931dbc579e55c77cd8a8da708849ec21e64cd2c59697fc782a7d5a167",
+      "size": 7948,
+      "sha256": "9651e467e29f960131f7b3d9ce28bd7ab83c10b2cb1e9d26d397d1119a3d416c",
       "mode": "100644"
     },
     {

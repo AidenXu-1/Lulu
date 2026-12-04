@@ -529,6 +529,7 @@ class ApprovedCollection(CollectionPage):
             details=dialog.result_details.toPlainText() if dialog.result else '',
             result=bool(dialog.result),complete=bool(dialog.result and dialog.result.complete),
             canOpen=bool(dialog.result and dialog.result.url),
+            canAdjust=not dialog.adjust_button.isHidden(),
             canSubmit=can_submit,submitLabel=dialog.save_button.text(),
         )
         if value!=self._last_feishu_payload:
@@ -545,6 +546,10 @@ class ApprovedCollection(CollectionPage):
             return done(True)
         if dialog.busy:
             return done(message='请等待当前飞书操作')
+        if action == 'adjust' and dialog.adjust_button.isHidden():
+            return done(message='请使用当前保存结果提供的操作')
+        if action == 'submit' and not dialog.save_button.isEnabled():
+            return done(message='当前保存状态无法继续')
         if action in {'connect','read','submit','adjust','open'}:
             operation = dict(connect=dialog._connect,read=dialog._discover,submit=dialog._save,
                              adjust=dialog._adjust,open=dialog._open_result)

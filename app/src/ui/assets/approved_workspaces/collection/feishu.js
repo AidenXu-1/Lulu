@@ -109,7 +109,7 @@ function openFeishu(state) {
   $('#feishuCancel').textContent=state.busy?'停止':state.result?'关闭':'取消';
   $('#feishuCancel').hidden=state.complete;
   $('#feishuOpen').hidden=!state.canOpen;
-  $('#feishuAdjust').hidden=!state.result||state.complete;
+  $('#feishuAdjust').hidden=!state.canAdjust;
   $('#feishuDetails').hidden=!state.details;
   $('#feishuDetails').textContent=state.details;
   LuluSelect.enhance(modal);

@@ -85,6 +85,7 @@ class CommentPages:
         self._reported_comments = False
         self.reply_owner = {}
         self._reply_pages = {}
+        self._reply_page_count = 0
         self.reply_target = 0
         self.reply_mismatch = False
         self._conflicted_threads = set()
@@ -92,6 +93,10 @@ class CommentPages:
     @property
     def ended(self):
         return self.cursor is None
+
+    @property
+    def reply_progress(self):
+        return len(self.reply_owner), self._reply_page_count
 
     def ingest(self, url, response):
         parts = urlsplit(url)
@@ -226,7 +231,11 @@ class CommentPages:
             ids = frozenset(str(r.get("cid")) for r in rows if isinstance(r, dict))
             pages = self._reply_pages.setdefault(parent, {})
             signature = following, ids
-            if pages.setdefault(cursor[0], signature) != signature:
+            previous = pages.get(cursor[0])
+            if previous is None:
+                pages[cursor[0]] = signature
+                self._reply_page_count += 1
+            elif previous != signature:
                 self._conflicted_threads.add(parent)
         for row in rows if isinstance(rows, list) else ():
             self._reply(parent, row)

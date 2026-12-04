@@ -116,10 +116,13 @@ class SaveResult:
     errors: list[str] = field(default_factory=list)
     target: dict = field(default_factory=dict)
     attachment_failed: int = 0
+    setup_stopped: bool = False
+    setup_needs_review: bool = False
 
     @property
     def complete(self):
-        return self.row_success == self.row_total and not self.attachment_failed
+        return (self.row_success == self.row_total and not self.attachment_failed
+                and not self.setup_stopped and not self.setup_needs_review)
 
     @property
     def url(self):
@@ -146,7 +149,14 @@ def _receipt_key(account: str, target: str, record: WorkArchiveRecord) -> str:
     return digest([account, target, source_identity(record)])
 
 
-def _create_table(selection: dict, store: SaveStore, account: str) -> dict:
+class _NewTableStopped(Exception):
+    def __init__(self, url: str = '', *, needs_review: bool = False):
+        self.url = url
+        self.needs_review = needs_review
+
+
+def _create_table(selection: dict, store: SaveStore, account: str,
+                  cancelled: Callable[[], bool] = lambda: False) -> dict:
     from .feishu_templates import template_definition
     job_key = digest([account, 'new-table', selection['operation_id']])
     previous = store.read(job_key)
@@ -154,45 +164,85 @@ def _create_table(selection: dict, store: SaveStore, account: str) -> dict:
         return previous['target']
     if previous.get('state') in {'pending', 'uncertain', 'created'}:
         raise ValueError('上次新建表格尚未确认，请打开已知链接核对后，将它作为已有表格使用：' + previous.get('url', '飞书云文档'))
+    resuming = previous.get('state') == 'paused'
     template = template_definition(selection.get('template_id', 'topic'))
-    fields = template['fields']
-    store.write(job_key, {'state':'pending'})
+    base = previous.get('base', {})
+    url = previous.get('url', '')
+    checkpoint = previous.get('checkpoint', {})
+
+    def check_stop():
+        if cancelled():
+            raise _NewTableStopped(url)
+
+    check_stop()
     try:
-        if selection.get('destination_kind') == 'wiki':
-            base = feishu.create_wiki_bitable(selection['space_id'], selection.get('node_token',''), selection['name'])
-        else:
-            body = {'name':selection['name']}
-            if selection.get('folder_token'):
-                body['folder_token'] = selection['folder_token']
-            base = feishu._api('POST', '/bitable/v1/apps', feishu._user_token(), json=body).get('app') or {}
-        if not base.get('app_token'):
-            raise ValueError('飞书未返回新表标识，请先核对云文档。')
-        url = base.get('url') or 'https://feishu.cn/base/' + base['app_token']
+        if not base:
+            store.write(job_key, {'state':'pending'})
+            try:
+                check_stop()
+            except _NewTableStopped:
+                store.write(job_key, {'state':'failed'})
+                raise
+            if selection.get('destination_kind') == 'wiki':
+                created = feishu.create_wiki_bitable(selection['space_id'], selection.get('node_token',''), selection['name'])
+            else:
+                body = {'name':selection['name']}
+                if selection.get('folder_token'):
+                    body['folder_token'] = selection['folder_token']
+                created = feishu._api('POST', '/bitable/v1/apps', feishu._user_token(), json=body).get('app') or {}
+            app_token = created.get('app_token')
+            url = created.get('url') or ''
+            if not app_token:
+                if url:
+                    store.write(job_key, {'state':'uncertain', 'url':url})
+                raise ValueError('飞书未返回新表标识，请先核对云文档。')
+            base = {'app_token':app_token}
+            url = url or 'https://feishu.cn/base/' + app_token
+        app_token = base['app_token']
         store.write(job_key, {'state':'created', 'url':url})
-        table_name = template['table_name']
-        table_id = feishu._prepare_initial_bitable_table(base['app_token'], table_name, fields, feishu._user_token())
-        view_path = f"/bitable/v1/apps/{base['app_token']}/tables/{table_id}/views"
-        views = feishu._api('GET', view_path, feishu._user_token(), params={'page_size':100})
-        items = views.get('items') or []
-        if views.get('has_more') or len(items) != 1 or not items[0].get('view_id'):
-            raise ValueError('新表的默认视图不符合预期，请在飞书核对后继续。')
-        feishu._api('PATCH', view_path+'/'+items[0]['view_id'], feishu._user_token(),
+        token = feishu._user_token()
+        table_id = feishu._prepare_initial_bitable_table(
+            app_token, template['table_name'], template['fields'], token,
+            checkpoint=checkpoint, before_write=check_stop,
+        )
+        check_stop()
+        view_path = f"/bitable/v1/apps/{app_token}/tables/{table_id}/views"
+        view = feishu._initial_bitable_view(view_path, token)
+        current_view = [view['view_id'], feishu._initial_bitable_name_hash(view.get('view_name'))]
+        if checkpoint and checkpoint['view'] != current_view:
+            raise ValueError('作品库的视图已在飞书发生变化，请先核对。')
+        check_stop()
+        feishu._api('PATCH', view_path+'/'+view['view_id'], token,
                     json={'view_name':template['view_name']})
-        actual = table_fields(base['app_token'], table_id)
+        actual = table_fields(app_token, table_id)
         chosen, _ = mapping.suggest_mapping(actual)
-        target = {'app_token':base['app_token'], 'table_id':table_id, 'url':bitable_url_with_table(url,table_id), 'name':selection['name'], 'field_map':chosen, 'account_id':account, 'template_id':selection['template_id']}
+        target = {'app_token':app_token, 'table_id':table_id, 'url':bitable_url_with_table(url,table_id), 'name':selection['name'], 'field_map':chosen, 'account_id':account, 'template_id':selection['template_id']}
         store.write(job_key, {'state':'ready', 'target':target})
         return dict(target, _fresh=True)
-    except feishu.FeishuApiError as exc:
-        # If the Base exists, preserve its URL; do not create a second one on retry.
-        previous = store.read(job_key)
-        if previous.get('state') == 'pending':
+    except _NewTableStopped:
+        if base:
+            store.write(job_key, {'state':'paused', 'base':base, 'url':url, 'checkpoint':checkpoint})
+        raise
+    except (RuntimeError, ValueError) as exc:
+        if not base and isinstance(exc, feishu.FeishuApiError):
             store.write(job_key, {'state':'failed'})
-        elif previous.get('state') == 'created':
-            raise feishu.FeishuApiError(exc.code,
-                '作品库已创建，但模板配置未完成；本次内容尚未存入。'
-                f'请先核对已有表格，避免重复新建（code {exc.code}）：' + previous.get('url', ''),
-                retry_after=exc.retry_after) from exc
+            if cancelled():
+                raise _NewTableStopped from exc
+        if isinstance(exc, feishu.FeishuTransportError) and not base:
+            url = url or exc.known_url
+            if url:
+                store.write(job_key, {'state':'uncertain', 'url':url})
+            elif exc.retryable_not_sent and not exc.uncertain:
+                store.write(job_key, {'state':'failed'})
+                if cancelled():
+                    raise _NewTableStopped from exc
+        if cancelled() or resuming:
+            raise _NewTableStopped(url, needs_review=True) from exc
+        if base:
+            message = f'作品库已创建，但模板配置未完成。请先核对飞书：{url}'
+            if isinstance(exc, feishu.FeishuApiError):
+                raise feishu.FeishuApiError(exc.code, message, retry_after=exc.retry_after) from exc
+            raise ValueError(message) from exc
         raise
 
 
@@ -209,7 +259,14 @@ def _existing_match(target: dict, selected: dict, record: WorkArchiveRecord) -> 
     return str(items[0].get('record_id') or '') if items else ''
 
 
-def _write_row(record: WorkArchiveRecord, target: dict, fields: list[dict], account: str, selection: dict, store: SaveStore) -> tuple[dict, bool, bool]:
+class _RowSaveStopped(Exception):
+    """A row write was stopped before dispatch."""
+
+
+def _write_row(record: WorkArchiveRecord, target: dict, fields: list[dict], account: str,
+               selection: dict, store: SaveStore, cancelled: Callable[[], bool]) -> tuple[dict, bool, bool]:
+    if cancelled():
+        raise _RowSaveStopped
     selected = mapping.validate_mapping(fields, target['field_map'])
     values = mapping.mapped_values(record, fields, target['field_map'])
     key = _receipt_key(account, target['app_token'] + '/' + target['table_id'], record)
@@ -222,20 +279,30 @@ def _write_row(record: WorkArchiveRecord, target: dict, fields: list[dict], acco
     record_id = old.get('record_id','') if update else ''
     if update and not record_id:
         record_id = _existing_match(target, selected, record)
+        if cancelled():
+            raise _RowSaveStopped
     if record_id:
         # A removed/inaccessible row is an error, never silently recreated.
         feishu._api('GET', f"/bitable/v1/apps/{target['app_token']}/tables/{target['table_id']}/records/{record_id}", feishu._user_token())
+    if cancelled():
+        raise _RowSaveStopped
     if same_operation and old.get('state') == 'done' and old.get('content_hash') == content_hash:
         return old, bool(record_id), True
     row = {'fields':values}
     action = 'update' if record_id else 'create'
     if record_id:
         row['record_id'] = record_id
+    token = feishu._user_token()
+    if cancelled():
+        raise _RowSaveStopped
     receipt = {'state':'pending', 'record_id':record_id, 'content_hash':content_hash, 'operation_id':selection['operation_id'], 'client_token':str(uuid4()), 'attachments':old.get('attachments',{}) if record_id else {}}
     store.write(key, receipt)
     path = f"/bitable/v1/apps/{target['app_token']}/tables/{target['table_id']}/records/batch_{action}?client_token={receipt['client_token']}"
+    if cancelled():
+        store.write(key, old)
+        raise _RowSaveStopped
     try:
-        response = feishu._api('POST',path,feishu._user_token(),json={'records':[row]})
+        response = feishu._api('POST',path,token,json={'records':[row]})
         rows = response.get('records') or []
         returned_id = str(rows[0].get('record_id') or '') if len(rows)==1 else ''
         if not returned_id or (record_id and returned_id != record_id):
@@ -367,7 +434,8 @@ def save_records(records: tuple[WorkArchiveRecord,...], selection: dict, *, stor
         account = account_info()['account_id']
         if selection.get('account_id') != account:
             raise ValueError('飞书账号发生变化，请重新选择保存位置。')
-        if cancelled():
+        new_table = selection.get('format') != 'document' and selection.get('mode') == 'new'
+        if not new_table and cancelled():
             if not records:raise ValueError('已停止，未创建或添加作品库。')
             result.row_cancelled=len(records)
             return result
@@ -375,12 +443,20 @@ def save_records(records: tuple[WorkArchiveRecord,...], selection: dict, *, stor
             from .feishu_documents import save_documents
             return save_documents(records, selection, account, store, cancelled, progress)
         target = dict(selection)
-        if selection['mode']=='new':
+        if new_table:
             prospective = [{'field_id':str(i),'field_name':f[0],'type':f[1]} for i,f in enumerate(mapping.template_fields(selection.get('template_id','topic')))]
             prospective_map, _ = mapping.suggest_mapping(prospective)
             for record in records:
                 mapping.mapped_values(record,prospective,prospective_map)
-            target = _create_table(selection,store,account)
+            try:
+                target = _create_table(selection, store, account, cancelled)
+            except _NewTableStopped as stopped:
+                result.setup_stopped = True
+                result.setup_needs_review = stopped.needs_review
+                result.row_cancelled = len(records)
+                if stopped.url:
+                    result.urls = [stopped.url]
+                return result
         fields = table_fields(target['app_token'],target['table_id'])
         if selection.get('add_fields'):
             if mapping.schema_fingerprint(fields) != selection.get('schema_fingerprint'):
@@ -421,7 +497,7 @@ def save_records(records: tuple[WorkArchiveRecord,...], selection: dict, *, stor
                 break
             progress(f'正在存入 {index+1}/{len(records)}：{record.title}')
             try:
-                receipt, updated, unchanged = _write_row(record,target,fields,account,selection,store)
+                receipt, updated, unchanged = _write_row(record,target,fields,account,selection,store,cancelled)
                 result.row_success+=1
                 result.updated+=int(updated)
                 result.unchanged+=int(unchanged)
@@ -429,6 +505,9 @@ def save_records(records: tuple[WorkArchiveRecord,...], selection: dict, *, stor
                 if problems:
                     result.attachment_failed+=1
                     result.errors.append(record.title+'：'+'；'.join(problems))
+            except _RowSaveStopped:
+                result.row_cancelled=len(records)-index
+                break
             except Exception as exc:
                 safe = isinstance(exc,(ValueError,feishu.FeishuApiError,feishu.FeishuTransportError))
                 message = str(exc) if safe else '保存未完成，请重试或核对飞书。'

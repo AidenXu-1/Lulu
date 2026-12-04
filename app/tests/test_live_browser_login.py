@@ -76,12 +76,20 @@ class LiveBrowserLoginTests(unittest.TestCase):
         page.quit.assert_called_once()
 
     def test_browser_missing_and_verification_errors_have_different_next_steps(self):
-        for code, expected in [('browser_missing', '先安装 Google Chrome'), ('browser_unverified', '更新或修复 Chrome')]:
+        for code, expected in [('browser_missing', '安装 Chrome 或 Edge'), ('browser_unverified', '更新或修复 Chrome')]:
             shell = SimpleNamespace(open=Mock(side_effect=BrowserShellError(code, 'synthetic diagnostic')))
             with self.subTest(code=code), self.assertRaises(LiveError) as caught:
                 login_cookie(Path('/isolated-fixture'), shell=shell)
             self.assertIn(expected, str(caught.exception))
             self.assertNotIn('synthetic diagnostic', str(caught.exception))
+            self.assertNotIn('Cookie', str(caught.exception))
+
+    def test_busy_browser_connection_explains_retry_without_asking_for_cookie(self):
+        shell = SimpleNamespace(open=Mock(side_effect=BrowserShellError("browser_port_busy", "fixture")))
+        with self.assertRaises(LiveError) as caught:
+            login_cookie(Path("/isolated-fixture"), shell=shell)
+        self.assertIn("本机连接被占用", str(caught.exception))
+        self.assertNotIn("Cookie", str(caught.exception))
 
     def test_installed_chrome_is_not_reported_missing_after_signature_timeout(self):
         with TemporaryDirectory() as temporary:

@@ -48,6 +48,36 @@ class MacBrowserTests(unittest.TestCase):
             page.quit(timeout=.5)
             stop.assert_called_once_with(self.process)
 
+    def test_browser_discovery_also_finds_apps_in_personal_applications(self):
+        from src.core.collect import browser_shell
+
+        root = Path(self.temp.name)
+        edge = root / "system/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+        chrome = root / "home/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        for executable in (edge, chrome):
+            executable.parent.mkdir(parents=True)
+            executable.touch()
+        system_choices = [
+            ("Chrome", str(root / "system/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")),
+            ("Edge", str(edge)),
+        ]
+        with patch.object(browser_shell, "_BROWSER_CANDIDATES", system_choices), \
+                patch.object(Path, "home", return_value=root / "home"):
+            self.assertEqual(browser_shell.detected_browsers(), [("Edge", str(edge)), ("Chrome", str(chrome))])
+
+    def test_chrome_in_personal_applications_requires_a_valid_signature(self):
+        chrome_app = Path(self.temp.name) / "Applications/Google Chrome.app"
+        executable = chrome_app / "Contents/MacOS/Google Chrome"
+        executable.parent.mkdir(parents=True)
+        executable.touch()
+        self.options.set_browser_path(str(executable))
+        unverified = m.system.ChromeInstallation(executable, "158.0", app_bundle=chrome_app, signature_valid=False)
+        with patch.object(m.system, "_system_chrome", return_value=unverified):
+            with self.assertRaises(m.ChromeLaunchError) as caught:
+                m.create_page(self.options, self.factory)
+        self.assertEqual(caught.exception.code, "browser_unverified")
+        self.patches["_launch_process"].assert_not_called()
+
     def test_foreign_listener_never_attached_or_stopped(self):
         stranger = replace(self.process, command_line='daily chrome', birth_epoch_ns=1)
         self.patches['_listener_processes'].return_value = (stranger,)

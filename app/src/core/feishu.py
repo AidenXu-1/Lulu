@@ -1250,11 +1250,11 @@ def _bitable_cell_is_blank(value: object) -> bool:
     return False
 
 
-def _remove_initial_blank_bitable_records(
+def _initial_blank_bitable_record_ids(
     app_token: str,
     table_id: str,
     token: str,
-) -> int:
+) -> list[str]:
     """只清理刚创建 Base 自带的全空记录，任何真实值都失败关闭。"""
 
     records: list[dict] = []
@@ -1293,9 +1293,23 @@ def _remove_initial_blank_bitable_records(
         record_ids.append(record_id)
     if len(record_ids) != len(set(record_ids)):
         raise RuntimeError("新建多维表格的空记录身份重复。")
+    return record_ids
 
+
+def _remove_initial_blank_bitable_records(
+    app_token: str,
+    table_id: str,
+    token: str,
+    *,
+    before_write: Callable[[], None] = lambda: None,
+    expected_ids: list[str] | None = None,
+) -> int:
+    record_ids = _initial_blank_bitable_record_ids(app_token, table_id, token)
+    if expected_ids is not None and not set(record_ids).issubset(expected_ids):
+        raise ValueError("作品库的记录已在飞书发生变化，请先核对。")
     for offset in range(0, len(record_ids), _BT_BATCH):
         chunk = record_ids[offset:offset + _BT_BATCH]
+        before_write()
         _api(
             "POST",
             (
@@ -1305,7 +1319,22 @@ def _remove_initial_blank_bitable_records(
             token,
             json={"records": chunk},
         )
+        if expected_ids is not None:
+            for record_id in chunk:
+                expected_ids.remove(record_id)
     return len(record_ids)
+
+
+def _initial_bitable_view(path: str, token: str) -> dict:
+    views = _api("GET", path, token, params={"page_size":100})
+    items = views.get("items") or []
+    if views.get("has_more") or len(items) != 1 or not items[0].get("view_id"):
+        raise ValueError("新表的默认视图不符合预期，请在飞书核对后继续。")
+    return items[0]
+
+
+def _initial_bitable_name_hash(name: str | None) -> str:
+    return hashlib.sha256(str(name or "").encode()).hexdigest()
 
 
 def _prepare_initial_bitable_table(
@@ -1313,6 +1342,9 @@ def _prepare_initial_bitable_table(
     name: str,
     fields: list,
     token: str,
+    *,
+    checkpoint: dict | None = None,
+    before_write: Callable[[], None] = lambda: None,
 ) -> str:
     """复用新建 Base 自带的唯一空白表。
 
@@ -1328,21 +1360,19 @@ def _prepare_initial_bitable_table(
     if not table_specs:
         raise ValueError("飞书数据表至少需要一个字段。")
 
+    listed_tables = (_list_bitable_tables if checkpoint is None else _list_all_bitable_tables)
     tables = [
         table
-        for table in _list_bitable_tables(app_token, token)
+        for table in listed_tables(app_token, token)
         if isinstance(table, dict) and str(table.get("table_id") or "")
     ]
     if len(tables) != 1:
         raise RuntimeError("新建多维表格的初始数据表数量异常。")
     table_id = str(tables[0]["table_id"])
-
-    _api(
-        "PATCH",
-        f"/bitable/v1/apps/{app_token}/tables/{table_id}",
-        token,
-        json={"name": str(name or "").strip() or "作品库"},
-    )
+    table_path = f"/bitable/v1/apps/{app_token}/tables/{table_id}"
+    table_name = str(name or "").strip() or "作品库"
+    if checkpoint is None:
+        _api("PATCH", table_path, token, json={"name": table_name})
 
     existing_fields = [
         field
@@ -1352,36 +1382,77 @@ def _prepare_initial_bitable_table(
     if not existing_fields:
         raise RuntimeError("新建多维表格没有可复用的初始字段。")
 
-    primary_id = str(existing_fields[0]["field_id"])
-    _api(
-        "PUT",
-        f"/bitable/v1/apps/{app_token}/tables/{table_id}/fields/{primary_id}",
-        token,
-        json=table_specs[0],
-    )
+    if checkpoint is not None:
+        from .feishu_mapping import schema_fingerprint
 
-    # 新建 Base 理论上只有一个主字段；若飞书后续增加默认空字段，
-    # 这些字段也属于本次刚创建的空表，可在写记录前安全移除。
-    for field in existing_fields[1:]:
-        field_id = str(field["field_id"])
-        _api(
-            "DELETE",
-            f"/bitable/v1/apps/{app_token}/tables/{table_id}/fields/{field_id}",
-            token,
-        )
+        # Snapshot the empty template before changing it. On resume, never
+        # mistake fields or blank rows added in Feishu for the defaults.
+        live_fields = {
+            str(field["field_id"]): schema_fingerprint([field])
+            for field in existing_fields
+        }
+        if len(live_fields) != len(existing_fields):
+            raise ValueError("飞书返回了重复的字段标识，请先核对。")
+        blank_ids = _initial_blank_bitable_record_ids(app_token, table_id, token)
+        view = _initial_bitable_view(table_path + "/views", token)
+        live_table = [table_id, _initial_bitable_name_hash(tables[0].get("name"))]
+        live_view = [view["view_id"], _initial_bitable_name_hash(view.get("view_name"))]
+        if not checkpoint:
+            checkpoint.update(table=live_table, view=live_view, fields=live_fields,
+                              default_ids=list(live_fields), blank_ids=blank_ids, steps={})
+        elif (checkpoint["table"] != live_table or checkpoint["view"] != live_view
+              or checkpoint["fields"] != live_fields
+              or not set(blank_ids).issubset(checkpoint["blank_ids"])):
+            raise ValueError("作品库的表结构或记录已在飞书发生变化，请先核对。")
 
-    for spec in table_specs[1:]:
+    steps = checkpoint["steps"] if checkpoint is not None else {}
+    default_ids = checkpoint["default_ids"] if checkpoint is not None else [
+        str(field["field_id"]) for field in existing_fields
+    ]
+    primary_id = default_ids[0]
+    field_path = table_path + "/fields"
+
+    if checkpoint is not None and "rename" not in steps:
+        before_write()
+        _api("PATCH", table_path, token, json={"name": table_name})
+        checkpoint["table"][1] = _initial_bitable_name_hash(table_name)
+        steps["rename"] = True
+
+    if "primary" not in steps:
+        before_write()
+        _api("PUT", f"{field_path}/{primary_id}", token, json=table_specs[0])
+        if checkpoint is not None:
+            checkpoint["fields"][primary_id] = schema_fingerprint([dict(table_specs[0], field_id=primary_id)])
+            steps["primary"] = True
+
+    for field_id in default_ids[1:]:
+        if checkpoint is not None and field_id not in checkpoint["fields"]:
+            continue
+        before_write()
+        _api("DELETE", f"{field_path}/{field_id}", token)
+        if checkpoint is not None:
+            del checkpoint["fields"][field_id]
+
+    for index, spec in enumerate(table_specs[1:], 1):
+        step = f"column:{index}"
+        if step in steps:
+            continue
         client_token = str(uuid4())
-        _api(
-            "POST",
-            (
-                f"/bitable/v1/apps/{app_token}/tables/{table_id}/fields"
-                f"?client_token={client_token}"
-            ),
-            token,
-            json=spec,
-        )
-    _remove_initial_blank_bitable_records(app_token, table_id, token)
+        before_write()
+        result = _api("POST", f"{field_path}?client_token={client_token}", token, json=spec)
+        if checkpoint is not None:
+            created_id = str((result.get("field") or {}).get("field_id") or "")
+            if not created_id or created_id in checkpoint["fields"]:
+                raise ValueError("飞书未确认新增字段，请先核对。")
+            checkpoint["fields"][created_id] = schema_fingerprint([dict(spec, field_id=created_id)])
+            steps[step] = True
+
+    before_write()
+    if checkpoint is None:
+        _remove_initial_blank_bitable_records(app_token, table_id, token)
+    else:
+        _remove_initial_blank_bitable_records(app_token, table_id, token, before_write=before_write,
+                                              expected_ids=checkpoint["blank_ids"])
     return table_id
 
 

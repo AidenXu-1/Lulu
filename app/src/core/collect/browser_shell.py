@@ -8,8 +8,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-import os
 import hashlib
+from pathlib import Path
 import socket
 import sys
 from typing import Any
@@ -36,7 +36,16 @@ _BROWSER_CANDIDATES = [
 
 
 def detected_browsers() -> list[tuple[str, str | None]]:
-    return [(n, p) for n, p in _BROWSER_CANDIDATES if os.path.exists(p)] or [("默认浏览器", None)]
+    found = {name: path for name, path in _BROWSER_CANDIDATES if Path(path).is_file()}
+    if sys.platform == "darwin":
+        personal_apps = Path.home() / "Applications"
+        for name, path in _BROWSER_CANDIDATES:
+            if name not in found:
+                executable = Path(path)
+                candidate = personal_apps / executable.relative_to(executable.parents[3])
+                if candidate.is_file():
+                    found[name] = str(candidate)
+    return list(found.items()) or [("默认浏览器", None)]
 
 
 class BrowserShellError(RuntimeError):
@@ -106,9 +115,10 @@ def _default_page_factory(options: Any) -> Any:
         ) from exc
     if sys.platform == "darwin":
         from .macos_browser import create_page, ChromeLaunchError
+        from .xhs_browser import XhsBrowserError
         try:
             return create_page(options, ChromiumPage)
-        except ChromeLaunchError as exc:
+        except (ChromeLaunchError, XhsBrowserError) as exc:
             raise BrowserShellError(exc.code, str(exc)) from None
     return ChromiumPage(options)
 
@@ -254,8 +264,17 @@ class BrowserShell:
                 return None
 
             options = self.options_factory()
-            if spec.browser_path:
-                options.set_browser_path(spec.browser_path)
+            browser_path = spec.browser_path
+            if (
+                not browser_path
+                and sys.platform == "darwin"
+                and paths.resolution.platform == "douyin"
+                and spec.profile_id == "default"
+                and not Path(getattr(options, "browser_path", None) or "").expanduser().is_absolute()
+            ):
+                browser_path = detected_browsers()[0][1]
+            if browser_path:
+                options.set_browser_path(browser_path)
             options.set_user_data_path(str(paths.user_data_dir))
             options.set_cache_path(str(paths.cache_dir))
             options.set_tmp_path(str(paths.temp_dir))

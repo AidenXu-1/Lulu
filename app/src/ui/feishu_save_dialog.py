@@ -269,9 +269,20 @@ class FeishuSaveDialog(SaveSurface, QDialog):
         self.status.setText(f'已存入 {result.row_success}/{result.row_total} 项'+(f'，附件待补充 {result.attachment_failed} 项' if result.attachment_failed else '')+(f'，待核对 {result.row_unconfirmed} 项' if result.row_unconfirmed else '')+(f'，已停止 {result.row_cancelled} 项' if result.row_cancelled else ''))
         if not self.records:self.status.setText('作品库已创建。' if self.context=='create' else '已添加到常用库。')
         self.open_button.setVisible(bool(result.url));self.save_button.setText('完成' if result.complete else '重试未完成项');self.cancel_button.setText('关闭')
-        if result.row_unconfirmed:
+        if result.setup_stopped:
+            if result.setup_needs_review:
+                self.status.setText('作品库配置结果待核对。' if result.url else '作品库是否已创建，需到飞书核对。')
+            elif result.url:
+                self.status.setText('作品库已创建，模板配置已停止。')
+                self.save_button.setText('继续配置')
+            else:
+                self.status.setText('已停止，尚未创建作品库。')
+            if result.row_cancelled:
+                self.status.setText(self.status.text() + f'本次 {result.row_cancelled} 项尚未存入。')
+        if result.row_unconfirmed or result.setup_needs_review:
             self.save_button.setText('请先核对飞书');self.save_button.setEnabled(False)
-        self.adjust_button.setVisible(not result.complete)
+        keep_target = result.setup_stopped and bool(result.url)
+        self.adjust_button.setVisible(not result.complete and not keep_target and not result.setup_needs_review)
         self.cancel_button.setVisible(not result.complete)
         self.connect_button.setEnabled(False)
         self.edit_mapping.setEnabled(True)
